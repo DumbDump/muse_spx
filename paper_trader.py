@@ -463,6 +463,7 @@ def get_pending_orders(account):
             "id": order.get("id"),
             "tag": order.get("tag"),
             "type": order.get("type"),
+            "duration": order.get("duration"),
             "symbols": symbols,
         })
     return pending
@@ -878,6 +879,26 @@ def cancel_order(account, order_id):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_calendar_close_shape(symbols):
+    """True when 4 symbols form a double-calendar close: one put and
+    one call at each of exactly two expiries. This worker's own
+    take-profit GTC (matching strikes at both expiries) and its Mode 2
+    conversion GTC (new longs $5 further OTM at the short expiry) both
+    have this shape; a condor or vertical close has one expiry, and a
+    single vertical has two legs, so neither matches."""
+    if len(symbols) != 4:
+        return False
+    by_expiry = {}
+    for s in symbols:
+        m = re.search(r"(\d{6})([PC])(\d{8})", s)
+        if not m:
+            return False
+        by_expiry.setdefault(m.group(1), set()).add(m.group(2))
+    if len(by_expiry) != 2:
+        return False
+    return all(sides == {"P", "C"} for sides in by_expiry.values())
+
+
 _STALE_TAKE_PROFIT_CANCEL_TRIED = set()
 
 
@@ -891,8 +912,15 @@ def cleanup_stale_take_profit_orders(account):
     available to be canceled'), and retrying a refused cancel every
     poll would spam the log — the entry path ignores credit orders
     anyway, so a refused cancel is logged once and the order is left
-    working. Only credit orders whose legs are all this worker's
-    underlying are touched."""
+    working. Only this worker's own take-profit GTCs are touched:
+    duration GTC and a double-calendar close shape (one put + one call
+    at each of two expiries). Tradier does not echo order tags in the
+    orders feed (verified Dec 1, 2026 — the feed has no "tag" key), so
+    the cleanup cannot scope by tag; the duration + shape checks are
+    what keep other workers' orders safe. Dec 1: the old version
+    cancelled the condor worker's Jan 4 entry (order 12320, a day
+    order) because it matched on credit + SPXW + expiry after today
+    alone — day orders are never this worker's take-profits."""
     try:
         pending = get_pending_orders(account)
     except Exception as exc:  # noqa: BLE001 - retry next poll
@@ -904,12 +932,21 @@ def cleanup_stale_take_profit_orders(account):
         symbols = order.get("symbols") or set()
         if not symbols or not all(s.startswith("SPXW") for s in symbols):
             continue
+        # Only GTC orders: every other worker enters with day orders,
+        # and this worker's take-profits are GTC.
+        if order.get("duration") != "gtc":
+            continue
         # Only this worker's own take-profit GTCs: their legs expire
         # after today. A 0DTE vertical (the trend worker's entry) has
         # legs expiring today and must never be cancelled here.
         today = datetime.now(TZ).date()
         if not all(_expiry_from_symbol(s) is not None
                    and _expiry_from_symbol(s) > today for s in symbols):
+            continue
+        # Only a double-calendar close shape: one put + one call at
+        # each of two expiries. A manual GTC condor/vertical close
+        # (one expiry, or two legs) must never be cancelled here.
+        if not _is_calendar_close_shape(symbols):
             continue
         order_id = str(order["id"])
         if order_id in _STALE_TAKE_PROFIT_CANCEL_TRIED:
