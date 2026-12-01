@@ -40,7 +40,9 @@ to the paper worker.
   reaches $1.00 (up to 4 steps, $20, never letting the short strike
   go in the money). If no nearby strikes reach $1.00, the limit is
   placed AT $1.00 and sits working until the spread's value rises
-  to it. The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
+  to it — unless the mid credit falls below $0.70 (CANCEL_CREDIT),
+  in which case the working entry order is cancelled and no entry
+  is placed until it recovers (Dec 1, 2026). The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
   after the primary credit order executes (Dec 1, 2026) — never
   alongside it at entry. Once placed it is a second-chance entry at
   the same legs, and the filled contracts are managed normally (50%
@@ -195,6 +197,11 @@ POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 PROFIT_TARGET_FRACTION = float(os.environ.get("PROFIT_TARGET_FRACTION", "0.50"))
 MIN_CREDIT = float(os.environ.get("MIN_CREDIT", "1.00"))
 MAX_CREDIT = float(os.environ.get("MAX_CREDIT", "2.50"))
+# A working entry order is cancelled when the spread's mid credit
+# falls below this (Dec 1, 2026): a $1.00 limit sitting on a spread
+# worth under $0.70 is stale — cancel it instead of waiting for the
+# value to rise to it. Also the floor for placing one at all.
+CANCEL_CREDIT = float(os.environ.get("CANCEL_CREDIT", "0.70"))
 MIN_LEG_VOLUME = int(os.environ.get("MIN_LEG_VOLUME", "10"))
 MAX_SHIFT_STEPS = int(os.environ.get("MAX_SHIFT_STEPS", "3"))
 MAX_CREDIT_STEPS = int(os.environ.get("MAX_CREDIT_STEPS", "4"))
@@ -472,7 +479,11 @@ def _credit_for(chain, short_strike, long_strike, kind):
 
 def select_spread(spx, direction, chain, expiry, held_strikes):
     """Pick the 0DTE vertical for the trend direction. Returns
-    (short_strike, long_strike, kind, limit, legs) or (None, reason).
+    (short_strike, long_strike, kind, limit, legs, mid_credit) or
+    (None, reason). mid_credit is the spread's mid credit at the
+    returned strikes — the limit is the nickel-rounded mid (or the
+    $1.00 floor in the fallback), so the caller uses mid_credit,
+    not the limit, to judge what the spread is worth.
     Bull: sell the put ~OTM_PCT below SPX, buy the put WIDTH lower.
     Bear: sell the call ~OTM_PCT above SPX, buy the call WIDTH higher.
     Strikes snap to the nearest listed $5 strike. If either leg's
@@ -592,7 +603,7 @@ def select_spread(spx, direction, chain, expiry, held_strikes):
         ("sell_to_open", option_symbol(expiry, short_strike, "P" if kind == "put" else "C"), ENTRY_CONTRACTS),
         ("buy_to_open", option_symbol(expiry, long_strike, "P" if kind == "put" else "C"), ENTRY_CONTRACTS),
     ]
-    return (short_strike, long_strike, kind, limit, legs), None
+    return (short_strike, long_strike, kind, limit, legs, credit), None
 
 
 def get_pending_orders(account):
@@ -1750,7 +1761,37 @@ def run_once():
                     log("no %s spread: %s (SPX %.2f)" % (direction, reason, spx))
                     time.sleep(POLL_SECONDS)
                     continue
-                short_strike, long_strike, kind, spread_credit, spread_legs = selected
+                short_strike, long_strike, kind, spread_credit, spread_legs, mid_credit = selected
+                # Cancel the working entry when the spread's mid credit
+                # falls below CANCEL_CREDIT (Dec 1, 2026): a $1.00
+                # limit sitting on a spread worth under $0.70 is
+                # stale — cancel it instead of waiting for the value
+                # to rise to it. Also the floor for placing one at
+                # all: no entry while the spread is worth under
+                # $0.70. Checked on the selected spread every poll,
+                # so it fires whether the working order's strikes
+                # still match or the market has moved on.
+                if mid_credit is not None and mid_credit < CANCEL_CREDIT:
+                    if working_entry is not None:
+                        if cancel_confirmed(account, working_entry["id"]):
+                            log("entry order %s cancelled, spread credit %.2f below %.2f"
+                                % (working_entry["id"], mid_credit, CANCEL_CREDIT))
+                            working_entry = None
+                        else:
+                            log("entry order %s still working, credit below %.2f, keeping it tracked"
+                                % (working_entry["id"], CANCEL_CREDIT))
+                    if stretch_entry is not None:
+                        if cancel_confirmed(account, stretch_entry["id"]):
+                            log("stretch entry order %s cancelled, spread credit %.2f below %.2f"
+                                % (stretch_entry["id"], mid_credit, CANCEL_CREDIT))
+                            stretch_entry = None
+                        else:
+                            log("stretch entry order %s still working, credit below %.2f, keeping it tracked"
+                                % (stretch_entry["id"], CANCEL_CREDIT))
+                    log("spread credit %.2f below %.2f, skipping entry"
+                        % (mid_credit, CANCEL_CREDIT))
+                    time.sleep(POLL_SECONDS)
+                    continue
                 # Working entries are kept only while they still match the
                 # trend direction and the strikes. Otherwise cancel the
                 # working entry (and the stretch, if one was placed)
