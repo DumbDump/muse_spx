@@ -33,35 +33,31 @@ to the paper worker.
   up on a leg.
 - Entry window 7:00 a.m.-12:00 p.m. America/Los_Angeles (10:00 a.m.-
   3:00 p.m. ET), weekdays only. One position at a time. An entry is
-  TWO 2-contract limit credit orders for the same legs, placed
-  together (Nov 25, 2026): the primary at the spread's mid, floored
-  at $1.00 (MIN_CREDIT), and a stretch order at a fixed $3.50 credit
-  (STRETCH_CREDIT). The legs are chosen so the spread pays at least
-  $1.00: when the ~0.5% out-of-the-money spread pays less, the
-  strikes move toward the money until the credit reaches $1.00 (up
-  to 4 steps, $20, never letting the short strike go in the money).
-  If no nearby strikes reach $1.00, the limit is placed AT $1.00 and
-  sits working until the spread's value rises to it. If the primary
-  fills first, the stretch order STAYS working (Nov 25, 2026: it is
-  NOT cancelled on the primary fill) and the single contract is
-  managed normally (50% GTC). The stretch is cancelled only when
-  the primary position closes — normally when its GTC take-profit
-  fills — or at the 12:00 window end. A restart orphans the stretch
-  (Dec 1, 2026: the 7380/7375 stretch survived its $0.50 take-profit
-  fill because the 08:46 push restarted the worker), so a sweep on
-  every confirmed-flat poll also cancels a stretch no position and
-  no other order references. If the stretch order
-  also fills while the primary is still open — both orders filled
-  — the worker cancels any take-profit GTC and places ONE GTC close
-  for all four contracts together at the average entry credit
-  (breakeven: no profit, no loss). If only the stretch fills, the
-  primary stays working (it normally fills within a poll or two at
-  ~$3.50 by price improvement); no GTC is placed until the primary
-  resolves, and the poll fallback and hard exit still cover the
-  position. Both orders stay working while the trend still matches,
-  and are cancelled if the trend flips or the window ends. A trend
-  flip while holding does NOT close and reverse: the open position
-  is held until an exit fires.
+  ONE 2-contract limit credit order at the spread's mid, floored
+  at $1.00 (MIN_CREDIT) — the primary. The legs are chosen so the
+  spread pays at least $1.00: when the ~0.5% out-of-the-money spread
+  pays less, the strikes move toward the money until the credit
+  reaches $1.00 (up to 4 steps, $20, never letting the short strike
+  go in the money). If no nearby strikes reach $1.00, the limit is
+  placed AT $1.00 and sits working until the spread's value rises
+  to it. The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
+  after the primary credit order executes (Dec 1, 2026) — never
+  alongside it at entry. Once placed it is a second-chance entry at
+  the same legs, and the filled contracts are managed normally (50%
+  GTC). The stretch is cancelled only when the position closes —
+  normally when its GTC take-profit fills — or at the 12:00 window
+  end. A restart orphans the stretch (Dec 1, 2026: the 7380/7375
+  stretch survived its $0.50 take-profit fill because the 08:46
+  push restarted the worker), so a sweep on every confirmed-flat
+  poll also cancels a stretch no position and no other order
+  references. If the stretch also fills while the primary is still
+  open — both orders filled — the worker cancels any take-profit
+  GTC and places ONE GTC close for all four contracts together at
+  the average entry credit (breakeven: no profit, no loss). The
+  primary stays working while the trend still matches, and is
+  cancelled if the trend flips, the strikes move, or the window
+  ends. A trend flip while holding does NOT close and reverse: the
+  open position is held until an exit fires.
 - NO ADOPTION: the worker tracks and manages ONLY the trades it opened
   itself in the current process run (its in-memory entry). It never
   picks up, manages, places a GTC on, or counts a round-trip for any
@@ -1258,6 +1254,17 @@ def cancel_orphaned_stretch_orders(account):
                 % (order["id"], exc))
 
 
+def _spread_legs_for_entry(entry, expiry):
+    """(side, symbol, qty) tuples for a credit vertical from a tracked
+    entry dict — the same construction select_spread uses, so the
+    stretch placed after the primary fills is the identical spread."""
+    side = "P" if entry["kind"] == "put" else "C"
+    return [
+        ("sell_to_open", option_symbol(expiry, entry["short_strike"], side), ENTRY_CONTRACTS),
+        ("buy_to_open", option_symbol(expiry, entry["long_strike"], side), ENTRY_CONTRACTS),
+    ]
+
+
 def run_once():
     if not API_KEY:
         log("TRADIER_API_KEY is not set, exiting")
@@ -1270,11 +1277,13 @@ def run_once():
            ENTRY_CONTRACTS, STRETCH_CREDIT, SPREAD_WIDTH, OTM_PCT * 100, EMA_FAST, EMA_SLOW,
            HARD_EXIT.strftime("%H:%M"), MAX_ROUND_TRIPS_PER_DAY))
     last_pnl_day = {}
-    # Working entry orders: TWO 1-contract limit credit orders for the
-    # same legs (Nov 25, 2026). The primary at the mid, the stretch
-    # at a fixed $3.50 credit. Both stay working while the trend
-    # still matches; both are cancelled when the trend flips, the
-    # strikes move, or the entry window ends.
+    # Working entry orders: the primary (a 2-contract limit credit
+    # order at the mid) and — once the primary fills — the stretch
+    # (a 2-contract limit credit order at a fixed $3.50 credit;
+    # Dec 1, 2026: placed only after the primary executes, never
+    # at entry). The primary stays working while the trend still
+    # matches; it is cancelled when the trend flips, the strikes
+    # move, or the entry window ends.
     working_entry = None
     stretch_entry = None
     # Sticky fill flags: set the first poll an entry order is seen
@@ -1291,9 +1300,10 @@ def run_once():
     # Whether the working GTC is a breakeven close (True) or the
     # 50% take-profit (False) — decides what a re-place places.
     gtc_is_breakeven = False
-    # Logged-once flag for the stretch-only wait (primary still
-    # working after the stretch filled).
-    stretch_waiting_logged = False
+    # Sticky flag: a stretch placement blocked once this trade
+    # (another order already holds the legs) is not retried every
+    # poll — the primary is still managed normally without it.
+    stretch_place_blocked = False
     # Working GTC take-profit: one debit GTC at 50% of the credit, placed
     # when a position opens. Cancelled on any close; a new one is placed
     # when the next position opens.
@@ -1406,6 +1416,44 @@ def run_once():
                 # filled) so later polls keep managing THIS spread.
                 if open_spread is None:
                     open_spread = working_entry or stretch_entry
+                # Stretch placement (Dec 1, 2026): the $3.50 stretch
+                # is placed ONLY after the primary credit order
+                # executes — never alongside it at entry. It is a
+                # second-chance entry at the same legs once the
+                # primary is filled, and stays working until the
+                # position closes or the window ends. Gated on the
+                # window: no new entry after 12:00. A blocked
+                # placement is attempted once per trade, not retried
+                # every poll.
+                if (primary_filled and stretch_entry is None
+                        and not stretch_filled
+                        and not stretch_place_blocked
+                        and now.time() < ENTRY_END):
+                    _stretch_entry = open_spread or working_entry
+                    if _stretch_entry is not None:
+                        _stretch_legs = _spread_legs_for_entry(_stretch_entry, today)
+                        _resp = place_order(account, "credit", STRETCH_CREDIT,
+                                            _stretch_legs,
+                                            exclude_order_id=(working_entry["id"]
+                                                              if working_entry is not None
+                                                              else None))
+                        if _resp.get("blocked"):
+                            stretch_place_blocked = True
+                            log("stretch entry blocked, continuing with primary only")
+                        elif _resp.get("dry_run"):
+                            pass
+                        else:
+                            _order2 = _resp.get("order", _resp)
+                            stretch_entry = {
+                                "id": _order2.get("id"),
+                                "direction": _stretch_entry["direction"],
+                                "short_strike": _stretch_entry["short_strike"],
+                                "long_strike": _stretch_entry["long_strike"],
+                                "kind": _stretch_entry["kind"],
+                            }
+                            own_entries.append(stretch_entry)
+                            log("stretch entry order %s placed at %.2f (primary filled)"
+                                % (stretch_entry["id"], STRETCH_CREDIT))
                 # Window end with a position open: a still-working
                 # entry order is a pending new entry, not part of
                 # the open position — cancel it (confirmed). The
@@ -1465,16 +1513,6 @@ def run_once():
                                 % (position_contracts, _c / (position_contracts * 100.0)))
                         else:
                             log("breakeven GTC blocked, will retry next poll")
-                # Only the stretch filled, primary still working:
-                # leave the primary working (it normally fills within
-                # a poll or two by price improvement); place no GTC
-                # until it resolves — the poll fallback and hard exit
-                # still cover the position.
-                elif stretch_filled and not primary_filled:
-                    if not stretch_waiting_logged:
-                        log("only stretch entry filled, primary %s still working, waiting for it to resolve"
-                            % (working_entry["id"] if working_entry is not None else "?"))
-                        stretch_waiting_logged = True
                 # Standing GTC take-profit: place one (buy back at 50%
                 # of the credit) when a position opens. The tracked
                 # GTC is verified by order id each poll: a GTC
@@ -1483,8 +1521,6 @@ def run_once():
                 # tracked id is no longer a working order, clear it
                 # so a fresh one is placed. In breakeven mode the
                 # re-place is a breakeven close, not a take-profit.
-                # While waiting on the primary after a stretch-only
-                # fill, no GTC is placed at all.
                 if working_gtc is not None and not gtc_order_working(account, working_gtc):
                     log("tracked GTC %s no longer working, will re-place"
                         % working_gtc)
@@ -1499,8 +1535,6 @@ def run_once():
                         if _legs is not None:
                             working_gtc = place_breakeven_gtc(account, _legs, _c)
                         gtc_is_breakeven = working_gtc is not None
-                    elif stretch_filled and not primary_filled:
-                        pass
                     else:
                         working_gtc = place_gtc_take_profit(account, legs, credit)
                         gtc_is_breakeven = False
@@ -1614,7 +1648,7 @@ def run_once():
                 gtc_is_breakeven = False
                 primary_filled = False
                 stretch_filled = False
-                stretch_waiting_logged = False
+                stretch_place_blocked = False
                 # An entry order left working after its position
                 # closed must not fill a new position later: cancel
                 # it now (confirmed). This is what cancels the
@@ -1718,7 +1752,8 @@ def run_once():
                     continue
                 short_strike, long_strike, kind, spread_credit, spread_legs = selected
                 # Working entries are kept only while they still match the
-                # trend direction and the strikes. Otherwise cancel both
+                # trend direction and the strikes. Otherwise cancel the
+                # working entry (and the stretch, if one was placed)
                 # and re-place at the new strikes.
                 _ref_entry = working_entry or stretch_entry
                 if _ref_entry is not None:
@@ -1768,11 +1803,11 @@ def run_once():
                     time.sleep(POLL_SECONDS)
                     continue
                 log("entry: SPX %.2f %s EMA %d %.2f / EMA %d %.2f, %s %d/%d %s "
-                    "primary limit %.2f x %d + stretch limit %.2f x %d"
+                    "primary limit %.2f x %d (stretch %.2f placed only after the primary fills)"
                     % (spx, direction, EMA_FAST, ema_fast, EMA_SLOW, ema_slow,
                        kind, short_strike, long_strike,
                        "bull put" if kind == "put" else "bear call",
-                       spread_credit, ENTRY_CONTRACTS, STRETCH_CREDIT, ENTRY_CONTRACTS))
+                       spread_credit, ENTRY_CONTRACTS, STRETCH_CREDIT))
                 resp = place_order(account, "credit", spread_credit, spread_legs)
                 if resp.get("blocked"):
                     time.sleep(POLL_SECONDS)
@@ -1790,30 +1825,10 @@ def run_once():
                 }
                 # Remember every entry this run placed, so the backstop
                 # can find a duplicate spread if one ever fills.
+                # Dec 1, 2026: the $3.50 stretch is NOT placed here —
+                # it is placed only after this primary executes (see
+                # the stretch placement in the position-open branch).
                 own_entries.append(working_entry)
-                # Second order: same legs, 2 contracts, fixed $3.50
-                # credit. Exclude the primary order id from the
-                # collision check — the pair is deliberate, not a
-                # duplicate.
-                resp2 = place_order(account, "credit", STRETCH_CREDIT, spread_legs,
-                                    exclude_order_id=working_entry["id"])
-                if resp2.get("blocked"):
-                    log("stretch entry blocked, continuing with primary only")
-                    stretch_entry = None
-                elif resp2.get("dry_run"):
-                    stretch_entry = None
-                else:
-                    order2 = resp2.get("order", resp2)
-                    stretch_entry = {
-                        "id": order2.get("id"),
-                        "direction": direction,
-                        "short_strike": short_strike,
-                        "long_strike": long_strike,
-                        "kind": kind,
-                    }
-                    own_entries.append(stretch_entry)
-                    log("stretch entry order %s placed at %.2f"
-                        % (stretch_entry["id"], STRETCH_CREDIT))
         except Exception as exc:  # noqa: BLE001 - keep the worker alive
             log("error: %s" % exc)
         time.sleep(POLL_SECONDS)
