@@ -13,6 +13,7 @@ Implements one fixed rule set, nothing else:
 - Short leg 3-5 DTE at entry, long leg the next expiry after the short leg.
   Any weekday pair qualifies.
 - Entry window 8:00 a.m.-12:30 p.m. America/Los_Angeles, weekdays only.
+  (Mode 2 opens at 7:00 a.m.; see below.)
 - Walk-up entry, no day skip: while flat and in the window, the worker
   evaluates every poll (3 minutes). When the cheapest pair previews at
   or under $12.00, it bids $9.00 and walks up $0.10 every 30 seconds to
@@ -20,6 +21,31 @@ Implements one fixed rule set, nothing else:
   opens the position. An unfilled cycle cancels and waits 5 minutes
   before the next cycle. Pairs over $12.00 are logged with their actual
   price and retried next poll.
+- Mode 2 (MODE=2, Dec 1, 2026) changes the entry and the exit only;
+  strikes, one-position gate, leg-collision avoidance, 50% stop and
+  time exit are unchanged:
+  * Window 7:00 a.m.-12:30 p.m. PT.
+  * Short leg exactly 7 DTE, long leg the next expiry (8 DTE or more).
+  * Entry only when the short leg's IV is higher than the long leg's
+    IV, on both the put side and the call side (mid_iv from the chain
+    greeks). A pair failing the IV gate is skipped like an
+    over-ceiling pair.
+  * Entry at the pair's bid: one GTC debit order at the calendar's bid
+    price (long bids minus short asks), cancelled after 5 minutes if
+    unfilled; an unfilled attempt waits 5 minutes before the next one.
+    Max debit still $12.00 — a bid above it is not placed.
+  * After a fill, instead of the 10% take-profit, the worker places a
+    GTC conversion order: sell-to-close the far long legs and
+    buy-to-open new long legs $5 further out-of-the-money at the short
+    expiry (call +5, put -5), at a net credit of the fill debit + $5.30.
+    A fill turns the calendar into two $5-wide vertical credit spreads
+    with $5.30 in hand against a $5 max loss on the tested side, so
+    the converted position is risk-free (worst case +$0.30). The
+    conversion GTC is healed on every poll while the calendar is open,
+    like the Mode 1 take-profit. The 10% poll exit does not run in
+    Mode 2. Once converted, the spreads are left alone until expiry
+    and still block new entries; the 50% stop and time exit apply only
+    to an unconverted calendar.
 - Max 5 contracts per trade, one position at a time — enforced by a
   hard gate, not just the per-poll read: before a walk-up cycle starts,
   and before every walk-up step, the worker re-reads open positions
@@ -118,6 +144,26 @@ WALK_STEP = float(os.environ.get("WALK_STEP", "0.10"))
 ENTRY_START = dtime(8, 0)
 ENTRY_END = dtime(12, 30)
 COOLDOWN_SECONDS = 300
+# Configure mode (Dec 1, 2026): MODE=1 is the original setup (walk-up
+# entry, 3-5 DTE short / next expiry long, 10% take-profit). MODE=2 is
+# the alternate setup below. Selected by the MODE env var, default 1.
+MODE = max(1, min(2, int(os.environ.get("MODE", "1"))))
+# Mode 2: entry window opens at 7:00 a.m. PT (end still 12:30 p.m.),
+# short leg 7 DTE, long leg the next expiry (8 DTE or more), entries
+# only when the short leg's IV beats the long leg's IV on both sides,
+# entry at the pair's bid as a GTC order cancelled after 5 minutes if
+# unfilled, max debit still $12. After a fill, a GTC conversion order
+# replaces the 10% take-profit: it closes the far long legs and opens
+# $5-further-OTM longs at the short expiry, turning the calendar into
+# two $5-wide vertical credit spreads, at a net credit of the fill
+# debit + $5.30 — the $5.30 covers the $5 width plus a $0.30 buffer,
+# so the converted spreads are risk-free (worst case +$0.30). The 50%
+# stop and the short-DTE <= 1 time exit still apply to an unconverted
+# calendar; once converted, the spreads are left alone until expiry
+# and still block new entries via the one-position gate.
+ENTRY_START_M2 = dtime(7, 0)
+BID_CANCEL_SECONDS = int(os.environ.get("BID_CANCEL_SECONDS", "300"))
+CONVERSION_BUFFER = 5.30
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "180"))
 STOP_LOSS_FRACTION = float(os.environ.get("STOP_LOSS_FRACTION", "0.50"))
 ORDER_TAG = os.environ.get("ORDER_TAG", "muse-spx")
@@ -224,6 +270,13 @@ def get_expirations():
     return out
 
 
+def entry_start_time():
+    """Entry window start for the configured mode: 7:00 a.m. PT in
+    Mode 2, 8:00 a.m. PT in Mode 1. The window end (12:30 p.m.) is
+    the same in both modes."""
+    return ENTRY_START_M2 if MODE == 2 else ENTRY_START
+
+
 def get_chain_mids(expiry):
     """Return {(strike, kind): mid} for one expiry, or {} when the endpoint
     returns no usable chain data (JSON null). Callers treat {} as 'this
@@ -294,6 +347,92 @@ def find_best_pair(spx_price, expirations):
         # No chain data at all: a transient endpoint outage, not a "no
         # qualifying pair" day. Raise so the poll retries instead of
         # marking today skipped.
+        raise ValueError("no option chains data from Tradier")
+    return best, cheapest
+
+
+def get_chain_quotes(expiry):
+    """Return {(strike, kind): (bid, ask, mid, iv)} for one expiry, or
+    {} when the endpoint returns no usable chain data. Mode 2 only:
+    the bid entry needs the legs' bid/ask, and the IV gate needs the
+    mid_iv greek. iv is None when the endpoint omits it, which fails
+    the IV gate (a pair with an unknown IV never qualifies)."""
+    data = api_get(
+        "/v1/markets/options/chains?symbol=SPX&expiration=%s&greeks=true"
+        % expiry.isoformat()
+    )
+    options_obj = data.get("options")
+    if not isinstance(options_obj, dict):
+        return {}
+    options = options_obj.get("option")
+    if options is None:
+        return {}
+    if isinstance(options, dict):
+        options = [options]
+    quotes = {}
+    for opt in options:
+        try:
+            bid = float(opt["bid"])
+            ask = float(opt["ask"])
+            greeks = opt.get("greeks") or {}
+            iv = greeks.get("mid_iv")
+            iv = None if iv is None else float(iv)
+            quotes[(float(opt["strike"]), opt["option_type"])] = (
+                bid, ask, (bid + ask) / 2.0, iv)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return quotes
+
+
+def find_best_pair_mode2(spx_price, expirations):
+    """Mode 2 pair selection. Return (qualifying, cheapest): the
+    cheapest pair passing the IV gate at or under MAX_DEBIT (or None),
+    plus the cheapest pair at any debit (or None when no candidate had
+    full chain data). A candidate is (short_exp, long_exp, put_strike,
+    call_strike, mid_debit, bid_price). The short leg is exactly 7 DTE,
+    the long leg the next listed expiry (8 DTE or more), strikes $50
+    each side like Mode 1. The IV gate requires the short leg's mid_iv
+    to beat the long leg's on both the put and the call side. The bid
+    price is the calendar's bid: long bids minus short asks — the
+    price the entry order pays."""
+    put_strike = round_strike(spx_price - 50)
+    call_strike = round_strike(spx_price + 50)
+    today = datetime.now(TZ).date()
+    best = None
+    cheapest = None
+    saw_chains = False
+    for i, short_exp in enumerate(expirations):
+        if (short_exp - today).days != 7:
+            continue
+        if i + 1 >= len(expirations):
+            continue
+        long_exp = expirations[i + 1]
+        if (long_exp - today).days < 8:
+            continue
+        short_q = get_chain_quotes(short_exp)
+        long_q = get_chain_quotes(long_exp)
+        if short_q or long_q:
+            saw_chains = True
+        try:
+            s_put, s_call = short_q[(put_strike, "put")], short_q[(call_strike, "call")]
+            l_put, l_call = long_q[(put_strike, "put")], long_q[(call_strike, "call")]
+        except KeyError:
+            continue
+        mid_debit = (l_put[2] + l_call[2]) - (s_put[2] + s_call[2])
+        bid = (l_put[0] + l_call[0]) - (s_put[1] + s_call[1])
+        candidate = (short_exp, long_exp, put_strike, call_strike,
+                     round(mid_debit, 2), round(bid, 2))
+        if cheapest is None or candidate[4] < cheapest[4]:
+            cheapest = candidate
+        iv_gate = (
+            s_put[3] is not None and l_put[3] is not None
+            and s_call[3] is not None and l_call[3] is not None
+            and s_put[3] > l_put[3] and s_call[3] > l_call[3])
+        if not iv_gate:
+            continue
+        if mid_debit <= MAX_DEBIT and (best is None or candidate[4] < best[4]):
+            best = candidate
+    if not saw_chains:
         raise ValueError("no option chains data from Tradier")
     return best, cheapest
 
@@ -600,6 +739,65 @@ def place_take_profit(account, legs, basis):
     return True
 
 
+def place_conversion(account, cal_legs, cal_basis):
+    """Place the Mode 2 risk-free conversion GTC for one open calendar.
+
+    The order closes the far long legs (sell to close) and opens new
+    long legs $5 further out-of-the-money at the short expiry (buy to
+    open call +5 / put -5), turning the calendar into two $5-wide
+    vertical credit spreads. It sits at a net credit of the fill debit
+    per share + $5.30, so a fill recovers the debit and leaves $5.30
+    against a $5 max loss on the tested side. Returns True when a
+    conversion order is now working (already pending or just placed),
+    False when nothing was placed (dry-run, placement failed, or the
+    legs are not a 4-leg calendar — a converted spread's legs are
+    handled by the caller, never here). Silent when one is already
+    working, so the per-poll check does not spam the log."""
+    shorts = [l for l in cal_legs if float(l["quantity"]) < 0]
+    longs = [l for l in cal_legs if float(l["quantity"]) > 0]
+    if len(shorts) != 2 or len(longs) != 2:
+        return False
+    short_exp = min(_expiry_from_symbol(l["symbol"]) for l in shorts)
+    short_put = next((l for l in shorts
+                      if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
+    short_call = next((l for l in shorts
+                       if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
+    long_put = next((l for l in longs
+                     if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
+    long_call = next((l for l in longs
+                      if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
+    if (short_exp is None or short_put is None or short_call is None
+            or long_put is None or long_call is None):
+        return False
+    put = _strike_from_symbol(short_put["symbol"])
+    call = _strike_from_symbol(short_call["symbol"])
+    if put is None or call is None:
+        return False
+    contracts = max(abs(int(l["quantity"])) for l in cal_legs)
+    conversion_legs = [
+        ("sell_to_close", long_call["symbol"], contracts),
+        ("sell_to_close", long_put["symbol"], contracts),
+        ("buy_to_open", option_symbol(short_exp, call + 5, "C"), contracts),
+        ("buy_to_open", option_symbol(short_exp, put - 5, "P"), contracts),
+    ]
+    debit_per_share = cal_basis / (contracts * 100.0)
+    target = round_nickel(debit_per_share + CONVERSION_BUFFER)
+    blocked, _ = has_blocking_pending_order(account, conversion_legs)
+    if blocked:
+        return True
+    resp = place_order(account, "credit", target, conversion_legs, duration="gtc")
+    if resp.get("blocked"):
+        return True
+    if resp.get("dry_run"):
+        return False
+    order = resp.get("order", resp)
+    log("conversion: placed GTC credit order id=%s at %.2f "
+        "(debit %.2f + %.2f) legs=%s"
+        % (order.get("id"), target, debit_per_share, CONVERSION_BUFFER,
+           conversion_legs))
+    return True
+
+
 def close_position(account, legs):
     """Build and place the closing order for the given open legs.
 
@@ -841,6 +1039,85 @@ def run_walkup_cycle(account, short_exp, long_exp, put, call):
     return False
 
 
+def run_bid_entry(account, short_exp, long_exp, put, call, bid_price):
+    """Mode 2 entry: one GTC debit order at the pair's bid price, held
+    up to BID_CANCEL_SECONDS (5 minutes) and cancelled if unfilled.
+
+    Places the order, then checks its status every 30 seconds. Returns
+    True when it filled (or partially filled — the remainder is
+    cancelled immediately, so the calendar's basis is final for the
+    conversion price). Returns False when the order was cancelled
+    unfilled, rejected, or blocked. A fill the status check misses is
+    caught by the re-check after the cancel. Only the worker's own
+    tagged order is ever cancelled. A cycle started inside the entry
+    window is allowed to finish even if the window ends mid-cycle."""
+    legs = [
+        ("sell_to_open", option_symbol(short_exp, put, "P"), CONTRACTS),
+        ("sell_to_open", option_symbol(short_exp, call, "C"), CONTRACTS),
+        ("buy_to_open", option_symbol(long_exp, put, "P"), CONTRACTS),
+        ("buy_to_open", option_symbol(long_exp, call, "C"), CONTRACTS),
+    ]
+    log("bid entry: GTC debit at %.2f short %s / long %s %dP/%dC"
+        % (bid_price, short_exp, long_exp, put, call))
+    if has_open_calendar(account):
+        log("bid entry: a calendar is already open, aborting")
+        return False
+    resp = place_order(account, "debit", bid_price, legs, duration="gtc")
+    if resp.get("blocked"):
+        log("bid entry: blocked by an existing pending order, aborting")
+        return False
+    if resp.get("dry_run"):
+        return False
+    order = resp.get("order", resp)
+    order_id = order.get("id")
+    if not order_id:
+        log("bid entry: order response without id, aborting: %s" % resp)
+        return False
+    placed_at = datetime.now(TZ)
+    while True:
+        time.sleep(30)
+        try:
+            status = get_order_status(account, order_id)
+        except Exception as exc:  # noqa: BLE001 - cancel anyway below
+            log("bid entry: status check failed (%s), cancelling order %s"
+                % (exc, order_id))
+            status = None
+        if status == "filled":
+            log("bid entry: filled at %.2f (order %s)" % (bid_price, order_id))
+            return True
+        if status == "partially_filled":
+            try:
+                cancel_order(account, order_id)
+            except Exception as exc:  # noqa: BLE001 - position exists anyway
+                log("bid entry: cancel of partial order %s failed (%s)"
+                    % (order_id, exc))
+            log("bid entry: partially filled at %.2f (order %s), remainder cancelled"
+                % (bid_price, order_id))
+            return True
+        if status in ("open", "pending", None):
+            if (datetime.now(TZ) - placed_at).total_seconds() >= BID_CANCEL_SECONDS:
+                try:
+                    cancel_order(account, order_id)
+                except Exception as exc:  # noqa: BLE001 - re-check below
+                    log("bid entry: cancel of order %s failed (%s)"
+                        % (order_id, exc))
+                # Re-check: it may have filled while the cancel was in flight.
+                try:
+                    if get_order_status(account, order_id) == "filled":
+                        log("bid entry: filled at %.2f (order %s)"
+                            % (bid_price, order_id))
+                        return True
+                except Exception:
+                    pass
+                log("bid entry: %.2f unfilled after %d min, cancelled"
+                    % (bid_price, BID_CANCEL_SECONDS // 60))
+                return False
+            continue
+        log("bid entry: order %s ended as %s at %.2f"
+            % (order_id, status, bid_price))
+        return False
+
+
 def pnl_snapshot(account):
     bal = get_balances(account)
     value, basis, legs = position_value_and_basis(account)
@@ -863,8 +1140,8 @@ def run_once():
         log("TRADIER_API_KEY is not set, exiting")
         return 1
     account = resolve_account()
-    log("account %s connected (paper host %s, trading %s, contracts %d)"
-        % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run", CONTRACTS))
+    log("account %s connected (paper host %s, trading %s, contracts %d, mode %d)"
+        % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run", CONTRACTS, MODE))
     last_pnl_day = {}
     next_cycle_time = None
     while True:
@@ -892,7 +1169,7 @@ def run_once():
                 spx_txt = "?"
             if legs:
                 flat_state = ""
-            elif ENTRY_START <= now.time() < ENTRY_END:
+            elif entry_start_time() <= now.time() < ENTRY_END:
                 if next_cycle_time is not None and now < next_cycle_time:
                     flat_state = ("cooling down until %s"
                                   % next_cycle_time.strftime("%H:%M"))
@@ -912,6 +1189,14 @@ def run_once():
                 # all. This loop also heals those: on the first poll
                 # after deploy, each calendar lacking a GTC gets one.
                 for cal_value, cal_basis, cal_legs in calendar_values(account):
+                    # Mode 2: a group that is not a 4-leg calendar is a
+                    # converted spread (two $5-wide verticals) or a
+                    # stray leg — left alone until expiry, never
+                    # re-managed as a calendar.
+                    if MODE == 2 and len(cal_legs) != 4:
+                        log("mode 2: converted/stray legs %s, leaving alone"
+                            % ([l["symbol"] for l in cal_legs],))
+                        continue
                     unrealized = cal_value - cal_basis
                     # Loss exit: close at the mid when the calendar has
                     # lost half its debit (value at or under
@@ -926,6 +1211,13 @@ def run_once():
                     if short_exp is not None and (short_exp - today).days <= 1:
                         log("short-leg expiry close: short leg expires %s" % short_exp)
                         close_position(account, cal_legs)
+                        continue
+                    if MODE == 2:
+                        # No 10% exit in Mode 2: the conversion GTC is
+                        # the exit. Heal it on every poll while the
+                        # calendar is open, like the Mode 1 take-profit.
+                        if cal_basis > 0:
+                            place_conversion(account, cal_legs, cal_basis)
                         continue
                     # 10% gain exit, any time of day: the fallback for
                     # when no take-profit order is working.
@@ -947,24 +1239,37 @@ def run_once():
                 # Walk-up entry, no day skip: while flat and in the
                 # window, evaluate every poll; an unfilled cycle cools
                 # down for 5 minutes before the next one.
-                if (ENTRY_START <= now.time() < ENTRY_END
+                if (entry_start_time() <= now.time() < ENTRY_END
                         and (next_cycle_time is None or now >= next_cycle_time)):
                     spx = get_spx_price()
-                    pair, cheapest = find_best_pair(spx, get_expirations())
+                    if MODE == 2:
+                        pair, cheapest = find_best_pair_mode2(spx, get_expirations())
+                    else:
+                        pair, cheapest = find_best_pair(spx, get_expirations())
                     if pair is None:
                         if cheapest is not None:
-                            log("no pair at or under %.2f "
-                                "(SPX %.2f, best pair %.2f short %s / long %s "
-                                "%dP/%dC), will retry next poll"
-                                % (MAX_DEBIT, spx, cheapest[4], cheapest[0],
-                                   cheapest[1], cheapest[2], cheapest[3]))
+                            if MODE == 2:
+                                log("no pair at or under %.2f passing the IV gate "
+                                    "(SPX %.2f, best pair %.2f short %s / long %s "
+                                    "%dP/%dC), will retry next poll"
+                                    % (MAX_DEBIT, spx, cheapest[4], cheapest[0],
+                                       cheapest[1], cheapest[2], cheapest[3]))
+                            else:
+                                log("no pair at or under %.2f "
+                                    "(SPX %.2f, best pair %.2f short %s / long %s "
+                                    "%dP/%dC), will retry next poll"
+                                    % (MAX_DEBIT, spx, cheapest[4], cheapest[0],
+                                       cheapest[1], cheapest[2], cheapest[3]))
                         else:
                             log("no pair at or under %.2f "
                                 "(SPX %.2f, no candidate pair had full chain data), "
                                 "will retry next poll"
                                 % (MAX_DEBIT, spx))
                     else:
-                        short_exp, long_exp, put, call, debit = pair
+                        if MODE == 2:
+                            short_exp, long_exp, put, call, debit, bid = pair
+                        else:
+                            short_exp, long_exp, put, call, debit = pair
                         # Leg-collision avoidance: if either of this
                         # calendar's strikes is already held in an open
                         # SPXW position (any lane — e.g. the trend
@@ -990,20 +1295,39 @@ def run_once():
                                 "(SPX %.2f)" % spx)
                             time.sleep(POLL_SECONDS)
                             continue
-                        log("entry: SPX %.2f short %s / long %s %dP/%dC modeled debit %.2f x %d"
-                            % (spx, short_exp, long_exp, put, call, debit, CONTRACTS))
-                        filled = run_walkup_cycle(account, short_exp, long_exp, put, call)
-                        if filled:
-                            # Place the take-profit immediately: a GTC
-                            # credit order at 110% of the debit actually
-                            # paid. If the fill has not shown in
-                            # positions yet, the per-poll check above
-                            # places it on the next poll.
-                            for _, fill_basis, fill_legs in calendar_values(account):
-                                if fill_legs and fill_basis > 0:
-                                    place_take_profit(account, fill_legs, fill_basis)
+                        if MODE == 2:
+                            log("entry mode 2: SPX %.2f short %s (7DTE) / long %s "
+                                "%dP/%dC mid debit %.2f bid %.2f x %d"
+                                % (spx, short_exp, long_exp, put, call, debit, bid,
+                                   CONTRACTS))
+                            filled = run_bid_entry(account, short_exp, long_exp,
+                                                   put, call, bid)
+                            if filled:
+                                # Place the conversion immediately: a GTC
+                                # credit order at debit + $5.30. If the
+                                # fill has not shown in positions yet,
+                                # the per-poll check above places it on
+                                # the next poll.
+                                for _, fill_basis, fill_legs in calendar_values(account):
+                                    if fill_legs and fill_basis > 0 and len(fill_legs) == 4:
+                                        place_conversion(account, fill_legs, fill_basis)
+                            else:
+                                next_cycle_time = datetime.now(TZ) + timedelta(minutes=5)
                         else:
-                            next_cycle_time = datetime.now(TZ) + timedelta(minutes=5)
+                            log("entry: SPX %.2f short %s / long %s %dP/%dC modeled debit %.2f x %d"
+                                % (spx, short_exp, long_exp, put, call, debit, CONTRACTS))
+                            filled = run_walkup_cycle(account, short_exp, long_exp, put, call)
+                            if filled:
+                                # Place the take-profit immediately: a GTC
+                                # credit order at 110% of the debit actually
+                                # paid. If the fill has not shown in
+                                # positions yet, the per-poll check above
+                                # places it on the next poll.
+                                for _, fill_basis, fill_legs in calendar_values(account):
+                                    if fill_legs and fill_basis > 0:
+                                        place_take_profit(account, fill_legs, fill_basis)
+                            else:
+                                next_cycle_time = datetime.now(TZ) + timedelta(minutes=5)
         except Exception as exc:  # noqa: BLE001 - keep the worker alive
             log("error: %s" % exc)
         time.sleep(POLL_SECONDS)
