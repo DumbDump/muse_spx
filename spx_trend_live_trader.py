@@ -21,8 +21,8 @@ to the paper worker.
   volume-weighted average cannot be computed from this feed.)
 - Spreads are $5 wide, short leg ~0.5% out of the money
   (snapped to the nearest listed $5 strike), long leg $5 further out.
-  Each entry order is 1 contract (ENTRY_CONTRACTS, Nov 25, 2026:
-  the worker places TWO 1-contract entry orders per trade — see
+  Each entry order is 2 contracts (ENTRY_CONTRACTS, Nov 30, 2026:
+  the worker places TWO 2-contract entry orders per trade — see
   below — so CONTRACTS is no longer the entry size).
 - Leg-collision avoidance: before entering, the worker reads every
   open SPXW position in the live account. If either leg's strike is
@@ -33,7 +33,7 @@ to the paper worker.
   up on a leg.
 - Entry window 7:00 a.m.-12:00 p.m. America/Los_Angeles (10:00 a.m.-
   3:00 p.m. ET), weekdays only. One position at a time. An entry is
-  TWO 1-contract limit credit orders for the same legs, placed
+  TWO 2-contract limit credit orders for the same legs, placed
   together (Nov 25, 2026): the primary at the spread's mid, floored
   at $1.00 (MIN_CREDIT), and a stretch order at a fixed $3.50 credit
   (STRETCH_CREDIT). The legs are chosen so the spread pays at least
@@ -47,9 +47,9 @@ to the paper worker.
   managed normally (50% GTC). The stretch is cancelled only when
   the primary position closes — normally when its GTC take-profit
   fills — or at the 12:00 window end. If the stretch order
-  also fills while the primary is still open — both contracts filled
+  also fills while the primary is still open — both orders filled
   — the worker cancels any take-profit GTC and places ONE GTC close
-  for both contracts together at the average entry credit
+  for all four contracts together at the average entry credit
   (breakeven: no profit, no loss). If only the stretch fills, the
   primary stays working (it normally fills within a poll or two at
   ~$3.50 by price improvement); no GTC is placed until the primary
@@ -86,7 +86,7 @@ to the paper worker.
   take-profit GTC is working (Nov 19, 2026: a one-poll phantom print
   tripped it and cancelled the good GTC). Exception: when BOTH entry
   orders filled, the take-profit is replaced by ONE GTC close for
-  both contracts at the average entry credit (breakeven) — see the
+  all four contracts at the average entry credit (breakeven) — see the
   entry rule above. The breakeven GTC fills on a retrace to the
   average; the poll fallback and the 12:55 p.m. PT hard exit remain
   as backstops. There is no
@@ -138,7 +138,7 @@ Railway setup:
 
 - Push this file plus Procfile to a repo, create a Railway service
   from it, and set TRADIER_API_KEY to a Tradier LIVE key and
-  CONTRACTS=1 (entries are 1 contract per order since Nov 25, 2026).
+  CONTRACTS=1 (entries are 2 contracts per order since Nov 30, 2026).
 - Procfile runs: spx-trend-live-worker: python spx_trend_live_trader.py
 - The worker loops forever, so Railway keeps it running. Logs are the
   P&L record: the program prints a heartbeat line every poll (so
@@ -178,10 +178,11 @@ BASE = "https://%s" % HOST
 API_KEY = os.environ.get("TRADIER_API_KEY", "")
 ENABLE_TRADING = os.environ.get("ENABLE_TRADING", "0") == "1"
 CONTRACTS = max(1, min(5, int(os.environ.get("CONTRACTS", "1"))))
-# Dual-order entry (Nov 25, 2026): each entry order is 1 contract,
-# whatever CONTRACTS says — CONTRACTS is kept only for the startup
-# log line, and Railway should carry CONTRACTS=1 to match.
-ENTRY_CONTRACTS = 1
+# Dual-order entry (Nov 25, 2026; 2 contracts per order from Nov 30, 2026):
+# each entry order is 2 contracts, whatever CONTRACTS says — CONTRACTS
+# is kept only for the startup log line, and Railway should carry
+# CONTRACTS=1 to match.
+ENTRY_CONTRACTS = 2
 # Fixed credit for the second ("stretch") entry order: same legs as
 # the primary, fills only if the spread's value rises to it.
 STRETCH_CREDIT = float(os.environ.get("STRETCH_CREDIT", "3.50"))
@@ -954,7 +955,7 @@ def place_breakeven_gtc(account, legs, credit):
     by BOTH entry orders (Nov 25, 2026): one debit order for all
     contracts together at the average entry credit — buy back at
     exactly what was received, no profit, no loss. `credit` is the
-    position's TOTAL credit (both contracts), so the per-share price
+    position's TOTAL credit (all four contracts), so the per-share price
     is the average of the two fill credits. Returns the order id,
     or None when the placement is blocked."""
     contracts = max(abs(int(leg["quantity"])) for leg in legs)
@@ -971,7 +972,7 @@ def verified_basis(account, entry):
     disagree, and the caller retries next poll. Used for the
     breakeven close, whose price comes straight from the basis: a
     stale credit would place the close at the wrong average (a
-    breakeven computed from one contract's credit over two
+    breakeven computed from one order's credit over all four
     contracts' legs locks in a loss). Same re-verify pattern as
     the poll-fallback guard (Nov 19, 2026). Returns
     (buyback, credit, legs), or (None, None, None) when the reads
@@ -1330,7 +1331,7 @@ def run_once():
                             log("stretch entry order %s still working at window end (position open), keeping it tracked"
                                 % stretch_entry["id"])
                 # BOTH entry orders filled: the combined position
-                # closes at breakeven, both contracts together.
+                # closes at breakeven, all four contracts together.
                 # Cancel any 50% take-profit GTC and place ONE
                 # breakeven GTC at the average entry credit.
                 if primary_filled and stretch_filled and position_contracts >= 2 and not breakeven_active:
@@ -1680,7 +1681,7 @@ def run_once():
                 # Remember every entry this run placed, so the backstop
                 # can find a duplicate spread if one ever fills.
                 own_entries.append(working_entry)
-                # Second order: same legs, 1 contract, fixed $3.50
+                # Second order: same legs, 2 contracts, fixed $3.50
                 # credit. Exclude the primary order id from the
                 # collision check — the pair is deliberate, not a
                 # duplicate.
