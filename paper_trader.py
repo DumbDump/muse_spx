@@ -33,7 +33,10 @@ Implements one fixed rule set, nothing else:
   * Entry at the pair's bid: one GTC debit order at the calendar's bid
     price (long bids minus short asks), cancelled after 5 minutes if
     unfilled; an unfilled attempt waits 5 minutes before the next one.
-    Max debit still $12.00 — a bid above it is not placed.
+    Max debit: no ceiling (MAX_DEBIT=0, Dec 1, 2026 — the $12.00
+    ceiling blocked every pair that morning, $16.20-16.85, so the user
+    removed it entirely). A bid above the ceiling is not placed when
+    one is set.
   * After a fill, instead of the 10% take-profit, the worker places a
     GTC conversion order: sell-to-close the far long legs and
     buy-to-open new long legs $5 further out-of-the-money at the short
@@ -138,7 +141,18 @@ BASE = "https://%s" % HOST
 API_KEY = os.environ.get("TRADIER_API_KEY", "")
 ENABLE_TRADING = os.environ.get("ENABLE_TRADING", "0") == "1"
 CONTRACTS = max(1, min(5, int(os.environ.get("CONTRACTS", "5"))))
+# MAX_DEBIT <= 0 means no ceiling: any debit qualifies (Dec 1, 2026 —
+# the $12 ceiling blocked every Mode 2 pair, $16.20-16.85, so the user
+# removed it entirely). float("inf") keeps every <= comparison working
+# unchanged; in Mode 1 the walk-up then runs until a fill, bidding up
+# $0.10 every 30s from $9.00.
 MAX_DEBIT = float(os.environ.get("MAX_DEBIT", "12.00"))
+if MAX_DEBIT <= 0:
+    MAX_DEBIT = float("inf")
+# Display phrase for the skip log: with a ceiling it names the cap,
+# without one the skip can only be the IV gate (Mode 2) or missing data.
+CEILING_TEXT = ("" if MAX_DEBIT == float("inf")
+                else "at or under %.2f " % MAX_DEBIT)
 WALK_START = float(os.environ.get("WALK_START", "9.00"))
 WALK_STEP = float(os.environ.get("WALK_STEP", "0.10"))
 ENTRY_START = dtime(8, 0)
@@ -1286,22 +1300,22 @@ def run_once():
                     if pair is None:
                         if cheapest is not None:
                             if MODE == 2:
-                                log("no pair at or under %.2f passing the IV gate "
+                                log("no pair %spassing the IV gate "
                                     "(SPX %.2f, best pair %.2f short %s / long %s "
                                     "%dP/%dC), will retry next poll"
-                                    % (MAX_DEBIT, spx, cheapest[4], cheapest[0],
+                                    % (CEILING_TEXT, spx, cheapest[4], cheapest[0],
                                        cheapest[1], cheapest[2], cheapest[3]))
                             else:
-                                log("no pair at or under %.2f "
+                                log("no pair %s"
                                     "(SPX %.2f, best pair %.2f short %s / long %s "
                                     "%dP/%dC), will retry next poll"
-                                    % (MAX_DEBIT, spx, cheapest[4], cheapest[0],
+                                    % (CEILING_TEXT, spx, cheapest[4], cheapest[0],
                                        cheapest[1], cheapest[2], cheapest[3]))
                         else:
-                            log("no pair at or under %.2f "
+                            log("no pair %s"
                                 "(SPX %.2f, no candidate pair had full chain data), "
                                 "will retry next poll"
-                                % (MAX_DEBIT, spx))
+                                % (CEILING_TEXT, spx))
                     else:
                         if MODE == 2:
                             short_exp, long_exp, put, call, debit, bid = pair
