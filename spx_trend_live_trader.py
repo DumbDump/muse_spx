@@ -46,7 +46,11 @@ to the paper worker.
   NOT cancelled on the primary fill) and the single contract is
   managed normally (50% GTC). The stretch is cancelled only when
   the primary position closes — normally when its GTC take-profit
-  fills — or at the 12:00 window end. If the stretch order
+  fills — or at the 12:00 window end. A restart orphans the stretch
+  (Dec 1, 2026: the 7380/7375 stretch survived its $0.50 take-profit
+  fill because the 08:46 push restarted the worker), so a sweep on
+  every confirmed-flat poll also cancels a stretch no position and
+  no other order references. If the stretch order
   also fills while the primary is still open — both orders filled
   — the worker cancels any take-profit GTC and places ONE GTC close
   for all four contracts together at the average entry credit
@@ -622,6 +626,8 @@ def get_pending_orders(account):
             "id": order.get("id"),
             "tag": order.get("tag"),
             "type": order.get("type"),
+            "duration": order.get("duration"),
+            "price": order.get("price"),
             "symbols": symbols,
         })
     return pending
@@ -1156,6 +1162,102 @@ class RoundTripCounter:
         return True
 
 
+def _is_stretch_shape(symbols, today):
+    """True when 2 symbols form a stretch entry: a $5-wide 0DTE
+    vertical — two legs, same expiry (today), same kind (both puts
+    or both calls), strikes SPREAD_WIDTH apart."""
+    if len(symbols) != 2:
+        return False
+    kinds = set()
+    strikes = set()
+    for s in symbols:
+        if _expiry_from_symbol(s) != today:
+            return False
+        kind, strike = _leg_kind_strike(s)
+        if kind is None:
+            return False
+        kinds.add(kind)
+        strikes.add(strike)
+    if len(kinds) != 1 or len(strikes) != 2:
+        return False
+    return abs(max(strikes) - min(strikes)) == SPREAD_WIDTH
+
+
+_ORPHAN_STRETCH_CANCEL_TRIED = set()
+
+
+def cancel_orphaned_stretch_orders(account):
+    """Cancel a stretch entry left working after its trade closed in
+    a previous process. The tracked-state cleanup in run_once only
+    knows orders this process placed, so a restart orphans the
+    stretch: Dec 1, 2026, the 7380/7375 bull put's $3.50 stretch
+    stayed working after its $0.50 take-profit GTC filled, because
+    the 08:46 push restarted the worker and the no-adoption rule
+    meant the new process never tracked the trade. Runs on
+    confirmed-flat polls only. A stretch is a day credit order at
+    exactly STRETCH_CREDIT for a 2-leg $5-wide SPXW vertical
+    expiring today. It is cancelled only when nothing else
+    references its legs: no open position holds them and no other
+    working order does — a still-working primary means the trade
+    may still fill, and an open position means the stretch is a
+    live second-chance entry. Tradier does not echo order tags in
+    the orders feed (verified Dec 1, 2026 — the feed has no "tag"
+    key), so the shape + price + no-other-reference checks are the
+    scoping. A manual day order at exactly $3.50 for the same shape
+    with no position and no other order on its legs would also be
+    cancelled; the user does not place those, and every cancel is
+    logged with the order id."""
+    try:
+        pending = get_pending_orders(account)
+    except Exception as exc:  # noqa: BLE001 - retry next poll
+        log("orphan-stretch sweep: pending orders read failed (%s)" % exc)
+        return
+    try:
+        positions = get_positions(account)
+    except Exception as exc:  # noqa: BLE001 - retry next poll
+        log("orphan-stretch sweep: positions read failed (%s), skipping" % exc)
+        return
+    held = set()
+    for p in positions:
+        sym = str(p.get("symbol", ""))
+        if sym.startswith("SPXW"):
+            held.add(sym)
+    today = datetime.now(TZ).date()
+    for order in pending:
+        if order.get("type") != "credit":
+            continue
+        if order.get("duration") != "day":
+            continue
+        try:
+            price = float(order.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if abs(price - STRETCH_CREDIT) > 0.005:
+            continue
+        symbols = order.get("symbols") or set()
+        if not _is_stretch_shape(symbols, today):
+            continue
+        if symbols & held:
+            continue
+        # Another working order on the same legs (the primary) means
+        # the trade may still fill — leave the stretch alone.
+        if any(str(o.get("id")) != str(order.get("id"))
+               and (o.get("symbols") or set()) == symbols
+               for o in pending):
+            continue
+        order_id = str(order["id"])
+        if order_id in _ORPHAN_STRETCH_CANCEL_TRIED:
+            continue
+        _ORPHAN_STRETCH_CANCEL_TRIED.add(order_id)
+        try:
+            cancel_order(account, order["id"])
+            log("orphan-stretch sweep: cancelled stretch order %s "
+                "(no position, no other order on its legs)" % order["id"])
+        except Exception as exc:  # noqa: BLE001 - retry is pointless, it is gone or refused
+            log("orphan-stretch sweep: cancel of order %s refused (%s)"
+                % (order["id"], exc))
+
+
 def run_once():
     if not API_KEY:
         log("TRADIER_API_KEY is not set, exiting")
@@ -1540,6 +1642,14 @@ def run_once():
                         else:
                             log("stretch entry order %s still working (spread gone), keeping it tracked"
                                 % stretch_entry["id"])
+                # Orphan-stretch sweep (Dec 1, 2026): a stretch left
+                # working after its trade closed in a PREVIOUS process
+                # — the tracked cleanup above only knows orders this
+                # process placed, so a restart orphans it. Runs on
+                # every confirmed-flat poll; it only cancels a stretch
+                # no position and no other order references, so a live
+                # pair is never touched.
+                cancel_orphaned_stretch_orders(account)
                 in_window = ENTRY_START <= now.time() < ENTRY_END
                 # Cancel working entries when the window ends: no entries
                 # after 12:00 p.m. PT, so a stale order must not fill late.
