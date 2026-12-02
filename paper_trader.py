@@ -27,8 +27,8 @@ Implements one fixed rule set, nothing else:
   * Window 7:00 a.m.-12:30 p.m. PT.
   * Short leg exactly 7 DTE, long leg the next expiry (8 DTE or more).
   * Entry only when the short leg's IV is higher than the long leg's
-    IV, on both the put side and the call side (mid_iv from the chain
-    greeks). A pair failing the IV gate is skipped like an
+    IV, on either the put side or the call side (mid_iv from the chain
+    greeks; Dec 2, 2026 — was both sides). A pair failing the IV gate is skipped like an
     over-ceiling pair.
   * Entry at the pair's bid: one GTC debit order at the calendar's bid
     price (long bids minus short asks), cancelled after 5 minutes if
@@ -166,7 +166,7 @@ MODE = max(1, min(2, int(os.environ.get("MODE", "1"))))
 # short leg 7 DTE, long leg the next expiry (8 DTE or more), entries
 # only when the short leg's IV beats the long leg's IV on both sides,
 # entry at the pair's bid as a GTC order cancelled after 5 minutes if
-# unfilled, max debit still $12. After a fill, a GTC conversion order
+# unfilled, max debit removed Dec 1, 2026 (MAX_DEBIT=0 = no ceiling).
 # replaces the 10% take-profit: it closes the far long legs and opens
 # $5-further-OTM longs at the short expiry, turning the calendar into
 # two $5-wide vertical credit spreads, at a net credit of the fill
@@ -406,7 +406,8 @@ def find_best_pair_mode2(spx_price, expirations):
     call_strike, mid_debit, bid_price). The short leg is exactly 7 DTE,
     the long leg the next listed expiry (8 DTE or more), strikes $50
     each side like Mode 1. The IV gate requires the short leg's mid_iv
-    to beat the long leg's on both the put and the call side. The bid
+    to beat the long leg's on either the put or the call side
+    (Dec 2, 2026 — was both sides). The bid
     price is the calendar's bid: long bids minus short asks — the
     price the entry order pays."""
     put_strike = round_strike(spx_price - 50)
@@ -439,9 +440,10 @@ def find_best_pair_mode2(spx_price, expirations):
         if cheapest is None or candidate[4] < cheapest[4]:
             cheapest = candidate
         iv_gate = (
-            s_put[3] is not None and l_put[3] is not None
-            and s_call[3] is not None and l_call[3] is not None
-            and s_put[3] > l_put[3] and s_call[3] > l_call[3])
+            (s_put[3] is not None and l_put[3] is not None
+             and s_put[3] > l_put[3])
+            or (s_call[3] is not None and l_call[3] is not None
+                and s_call[3] > l_call[3]))
         if not iv_gate:
             continue
         if mid_debit <= MAX_DEBIT and (best is None or candidate[4] < best[4]):
