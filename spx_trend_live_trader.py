@@ -42,7 +42,12 @@ to the paper worker.
   placed AT $1.00 and sits working until the spread's value rises
   to it — unless the mid credit falls below $0.70 (CANCEL_CREDIT),
   in which case the working entry order is cancelled and no entry
-  is placed until it recovers (Dec 1, 2026). The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
+  is placed until it recovers (Dec 1, 2026). When VIX is under 20
+  (VIX_BUMP_MAX), the primary limit is the mid (or the $1.00 floor)
+  plus $0.70 (VIX_OFFSET, env-overridable, Dec 2, 2026) — ask for
+  more credit in calm markets; the $2.50 cap still applies to the
+  mid, so the bumped limit tops out at $3.20, and a failed VIX read
+  means no bump. The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
   after the primary credit order executes (Dec 1, 2026) — never
   alongside it at entry. Once placed it is a second-chance entry at
   the same legs, and the filled contracts are managed normally (50%
@@ -202,6 +207,15 @@ MAX_CREDIT = float(os.environ.get("MAX_CREDIT", "2.50"))
 # worth under $0.70 is stale — cancel it instead of waiting for the
 # value to rise to it. Also the floor for placing one at all.
 CANCEL_CREDIT = float(os.environ.get("CANCEL_CREDIT", "0.70"))
+# Low-VIX entry bump (Dec 2, 2026): when VIX is under VIX_BUMP_MAX,
+# the primary entry limit is the mid (or the $1.00 floor) plus
+# VIX_OFFSET — ask for more credit in calm markets. The $2.50 cap
+# still applies to the mid at selection time, so the bumped limit
+# tops out at $3.20, always below the $3.50 stretch. A failed VIX
+# read means no bump (place at the mid as before), never a skipped
+# entry. VIX_OFFSET is env-overridable, default $0.70.
+VIX_OFFSET = float(os.environ.get("VIX_OFFSET", "0.70"))
+VIX_BUMP_MAX = float(os.environ.get("VIX_BUMP_MAX", "20"))
 MIN_LEG_VOLUME = int(os.environ.get("MIN_LEG_VOLUME", "10"))
 MAX_SHIFT_STEPS = int(os.environ.get("MAX_SHIFT_STEPS", "3"))
 MAX_CREDIT_STEPS = int(os.environ.get("MAX_CREDIT_STEPS", "4"))
@@ -274,6 +288,38 @@ def get_spx_price():
     if not isinstance(quote, dict) or quote.get("last") is None:
         raise ValueError("SPX quote unavailable (null quote)")
     return float(quote["last"])
+
+
+def get_vix():
+    """VIX index last price, same quote shape as get_spx_price."""
+    data = api_get("/v1/markets/quotes?symbols=VIX&greeks=false")
+    quotes_obj = data.get("quotes")
+    if not isinstance(quotes_obj, dict):
+        raise ValueError("VIX quote unavailable (null quotes)")
+    quote = quotes_obj.get("quote")
+    if isinstance(quote, list):
+        quote = quote[0] if quote else None
+    if not isinstance(quote, dict) or quote.get("last") is None:
+        raise ValueError("VIX quote unavailable (null quote)")
+    return float(quote["last"])
+
+
+def vix_bump():
+    """Low-VIX entry bump (Dec 2, 2026).
+
+    Returns (bump, vix): (VIX_OFFSET, vix) when VIX is under
+    VIX_BUMP_MAX, else (0.0, vix). A failed VIX read returns
+    (0.0, None) — place at the mid as before, never skip the entry
+    over it."""
+    try:
+        vix = get_vix()
+    except Exception as exc:  # noqa: BLE001 - no bump, keep trading
+        log("VIX unavailable (%s), no entry bump" % exc)
+        return 0.0, None
+    if vix >= VIX_BUMP_MAX:
+        return 0.0, vix
+    log("VIX %.2f under %.2f, entry bump +%.2f" % (vix, VIX_BUMP_MAX, VIX_OFFSET))
+    return VIX_OFFSET, vix
 
 
 def round_strike(price):
@@ -1843,6 +1889,15 @@ def run_once():
                         % _blocking_id)
                     time.sleep(POLL_SECONDS)
                     continue
+                # Low-VIX bump (Dec 2, 2026): VIX under VIX_BUMP_MAX
+                # adds VIX_OFFSET to the primary limit (mid or $1.00
+                # floor). The $2.50 cap applies to the mid at
+                # selection time, so the bumped limit tops out at
+                # $3.20 — always below the $3.50 stretch. A failed
+                # VIX read means no bump, never a skipped entry.
+                bump, _vix = vix_bump()
+                if bump:
+                    spread_credit = round_nickel(spread_credit + bump)
                 log("entry: SPX %.2f %s EMA %d %.2f / EMA %d %.2f, %s %d/%d %s "
                     "primary limit %.2f x %d (stretch %.2f placed only after the primary fills)"
                     % (spx, direction, EMA_FAST, ema_fast, EMA_SLOW, ema_slow,
