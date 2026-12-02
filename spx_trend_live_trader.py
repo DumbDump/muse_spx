@@ -214,6 +214,8 @@ CANCEL_CREDIT = float(os.environ.get("CANCEL_CREDIT", "0.70"))
 # tops out at $3.20, always below the $3.50 stretch. A failed VIX
 # read means no bump (place at the mid as before), never a skipped
 # entry. VIX_OFFSET is env-overridable, default $0.70.
+# (Trigger commit: Railway never deployed 5df035a3, so this
+# comment-only change re-triggers the auto-deploy.)
 VIX_OFFSET = float(os.environ.get("VIX_OFFSET", "0.70"))
 VIX_BUMP_MAX = float(os.environ.get("VIX_BUMP_MAX", "20"))
 MIN_LEG_VOLUME = int(os.environ.get("MIN_LEG_VOLUME", "10"))
