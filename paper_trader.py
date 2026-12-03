@@ -398,12 +398,20 @@ def get_chain_quotes(expiry):
     return quotes
 
 
+def fmt_iv(iv):
+    """Format a mid_iv for the skip log: two decimals, or 'n/a' when
+    the chain omitted it (a missing IV fails that side of the gate)."""
+    return "n/a" if iv is None else "%.2f" % iv
+
+
 def find_best_pair_mode2(spx_price, expirations):
     """Mode 2 pair selection. Return (qualifying, cheapest): the
     cheapest pair passing the IV gate at or under MAX_DEBIT (or None),
     plus the cheapest pair at any debit (or None when no candidate had
     full chain data). A candidate is (short_exp, long_exp, put_strike,
-    call_strike, mid_debit, bid_price). The short leg is exactly 7 DTE,
+    call_strike, mid_debit, bid_price, s_put_iv, l_put_iv, s_call_iv,
+    l_call_iv) — the four mid_iv values ride along so the skip log can
+    say why the gate failed. The short leg is exactly 7 DTE,
     the long leg the next listed expiry (8 DTE or more), strikes $50
     each side like Mode 1. The IV gate requires the short leg's mid_iv
     to beat the long leg's on either the put or the call side
@@ -436,7 +444,8 @@ def find_best_pair_mode2(spx_price, expirations):
         mid_debit = (l_put[2] + l_call[2]) - (s_put[2] + s_call[2])
         bid = (l_put[0] + l_call[0]) - (s_put[1] + s_call[1])
         candidate = (short_exp, long_exp, put_strike, call_strike,
-                     round(mid_debit, 2), round(bid, 2))
+                     round(mid_debit, 2), round(bid, 2),
+                     s_put[3], l_put[3], s_call[3], l_call[3])
         if cheapest is None or candidate[4] < cheapest[4]:
             cheapest = candidate
         iv_gate = (
@@ -1304,9 +1313,13 @@ def run_once():
                             if MODE == 2:
                                 log("no pair %spassing the IV gate "
                                     "(SPX %.2f, best pair %.2f short %s / long %s "
-                                    "%dP/%dC), will retry next poll"
+                                    "%dP/%dC, put IV short %s vs long %s, "
+                                    "call IV short %s vs long %s), "
+                                    "will retry next poll"
                                     % (CEILING_TEXT, spx, cheapest[4], cheapest[0],
-                                       cheapest[1], cheapest[2], cheapest[3]))
+                                       cheapest[1], cheapest[2], cheapest[3],
+                                       fmt_iv(cheapest[6]), fmt_iv(cheapest[7]),
+                                       fmt_iv(cheapest[8]), fmt_iv(cheapest[9])))
                             else:
                                 log("no pair %s"
                                     "(SPX %.2f, best pair %.2f short %s / long %s "
@@ -1320,7 +1333,8 @@ def run_once():
                                 % (CEILING_TEXT, spx))
                     else:
                         if MODE == 2:
-                            short_exp, long_exp, put, call, debit, bid = pair
+                            (short_exp, long_exp, put, call, debit, bid,
+                             _, _, _, _) = pair
                         else:
                             short_exp, long_exp, put, call, debit = pair
                         # Leg-collision avoidance: if either of this
