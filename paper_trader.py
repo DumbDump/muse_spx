@@ -1001,26 +1001,43 @@ def held_spxw_strikes(account):
 
 
 def has_open_calendar(account):
-    """True when the paper account holds any open SPXW calendar legs
-    expiring after today — i.e. this worker already has a position.
-    This is the hard one-position gate: it re-reads positions fresh
-    from Tradier (never trusting a cached or poll-start read), so a
-    stale or empty positions feed at poll time cannot let a second
-    calendar open. The trend worker's 0DTE legs expire today and are
-    excluded, so they never block this worker's entry."""
+    """True when the paper account holds an unconverted SPXW double
+    calendar — i.e. this worker already has a position to manage.
+
+    A calendar is a strike held at two different expiries with
+    opposite sides: short at one expiry, long at the next. Converted
+    spreads (all legs at one expiry, $5-wide verticals) and other
+    lanes' single-expiry positions (e.g. the condor worker's iron
+    condor) are not calendars and do not block a new entry: once a
+    calendar is converted, the worker may open a new trade. This is
+    the hard one-position gate: it re-reads positions fresh from
+    Tradier (never trusting a cached or poll-start read), so a stale
+    or empty positions feed at poll time cannot let a second calendar
+    open. The trend worker's 0DTE legs expire today and are excluded,
+    so they never block this worker's entry."""
     today = datetime.now(TZ).date()
     try:
+        short_exps = {}  # strike -> expiries held short
+        long_exps = {}   # strike -> expiries held long
         for p in get_positions(account):
             sym = str(p.get("symbol", ""))
             if not sym.startswith("SPXW"):
                 continue
             exp = _expiry_from_symbol(sym)
-            if exp is not None and exp > today:
-                return True
+            strike = _strike_from_symbol(sym)
+            if exp is None or strike is None or exp <= today:
+                continue
+            book = (short_exps if float(p.get("quantity", 0)) < 0
+                    else long_exps)
+            book.setdefault(strike, set()).add(exp)
+        for strike, sexps in short_exps.items():
+            for lexp in long_exps.get(strike, ()):
+                if any(sexp != lexp for sexp in sexps):
+                    return True
+        return False
     except Exception as exc:  # noqa: BLE001 - a failed read is not "flat"
         log("one-position gate: positions read failed (%s), treating as holding" % exc)
         return True
-    return False
 
 
 def run_walkup_cycle(account, short_exp, long_exp, put, call):
@@ -1219,13 +1236,19 @@ def run_once():
                     pnl_snapshot(account)
                     last_pnl_day[hour] = today
             value, basis, legs = position_value_and_basis(account)
+            # Entry gate, read fresh each poll: True only while an
+            # unconverted calendar is open. Converted spreads and
+            # other lanes' single-expiry positions do not block a new
+            # entry, so the worker can open a new trade once a
+            # calendar is converted.
+            open_cal = has_open_calendar(account)
             # Heartbeat every poll: one short line so the log always shows
             # the worker is alive and what it is doing.
             try:
                 spx_txt = "%.2f" % get_spx_price()
             except Exception:
                 spx_txt = "?"
-            if legs:
+            if open_cal:
                 flat_state = ""
             elif entry_start_time() <= now.time() < ENTRY_END:
                 if next_cycle_time is not None and now < next_cycle_time:
@@ -1287,7 +1310,14 @@ def run_once():
                     # calendar, silent when one is already working.
                     if cal_basis > 0:
                         place_take_profit(account, cal_legs, cal_basis)
-            else:
+            # Entry evaluation runs whenever no unconverted calendar
+            # is open — flat, or holding only converted spreads /
+            # other lanes' single-expiry positions — while the manage
+            # loop above still runs over any open legs. One calendar
+            # at a time still holds: while a calendar is open, this
+            # block is skipped. (Body indented one extra level: it
+            # was the else-branch of the manage loop.)
+            if not open_cal:
                 # Clean up a stale take-profit first: a credit order left
                 # working after its position closed another way must not
                 # block the next entry (the entry path ignores credit
