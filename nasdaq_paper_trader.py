@@ -26,6 +26,11 @@ Nasdaq-100 names by market cap, on the paper account only:
   (NVDA, AAPL, MSFT, AMZN, GOOGL, TSLA, AVGO, META, MU, AMD) qualify
   most days.
 - Entry window 8:00 a.m.-12:30 p.m. America/Los_Angeles, weekdays only.
+- No opens or closes before 7:00 a.m. America/Los_Angeles (TRADE_START):
+  the exit checks used to run on every poll, and on Dec 9, 2026 the
+  worker closed AAPL #5 at 06:37 PT on noisy pre-market quotes, below
+  its take-profit. Entries already start at 8:00 a.m.; this floor
+  governs exits.
 - One bid per cycle, walking up from the spread's bid to its mid:
   while a ticker is flat and in the window, the worker evaluates it
   every poll and places a single debit limit order. The first bid is at
@@ -184,10 +189,28 @@ SHORT_DTE_MIN = int(os.environ.get("SHORT_DTE_MIN", "5"))
 SHORT_DTE_MAX = int(os.environ.get("SHORT_DTE_MAX", "7"))
 ENTRY_START = dtime(8, 0)
 ENTRY_END = dtime(12, 30)
+# No opens or closes before 7:00 a.m. America/Los_Angeles (user
+# instruction Dec 9, 2026). The entry window already starts at 8:00
+# a.m.; this floor governs the exit checks, which used to run on every
+# poll at any time of day — on Dec 9, 2026 the worker closed AAPL #5
+# at 06:37 PT on noisy pre-market quotes, below its take-profit.
 COOLDOWN_SECONDS = 300
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "600"))
 STOP_LOSS_FRACTION = float(os.environ.get("STOP_LOSS_FRACTION", "0.50"))
 ORDER_TAG_PREFIX = os.environ.get("ORDER_TAG_PREFIX", "muse-nasdaq")
+
+TRADE_START = dtime(7, 0)
+
+
+def can_trade_at(now):
+    """True once the 7:00 a.m. PT floor is reached.
+
+    The worker takes no trading action — no entry bid, no exit close,
+    no take-profit placement — before 7:00 a.m. America/Los_Angeles.
+    Weekday gating lives in the main loop, not here.
+    """
+    return now.time() >= TRADE_START
+
 
 # Expirations are cached per ticker per calendar day: the listed
 # expirations only change overnight, and re-fetching them for 20 tickers
@@ -959,6 +982,14 @@ def run_once():
                 bid_orders.pop(ticker, None)
                 walk_offsets.pop(ticker, None)
                 unrealized = value - basis
+                # No trading action before 7:00 a.m. PT (TRADE_START):
+                # the exit checks below used to run on every poll, and
+                # on Dec 9, 2026 the worker closed AAPL #5 at 06:37 PT
+                # on noisy pre-market quotes, below its take-profit.
+                # The ticker still counts as holding, so entries for it
+                # stay blocked; only the close/TP actions are skipped.
+                if not can_trade_at(now):
+                    continue
                 # Loss exit: close at the mid when the position has lost
                 # half the debit (value at or under STOP_LOSS_FRACTION of
                 # basis). Poll-based — the GTC slot is held by the
@@ -979,7 +1010,8 @@ def run_once():
                     close_position(account, ticker, legs)
                     time.sleep(POLL_SECONDS)
                     continue
-                # 10% gain exit, any time of day. This is the fallback
+                # 10% gain exit, any time from 7:00 a.m. PT on. This is
+                # the fallback
                 # for when no take-profit order is working: there is no
                 # end-of-day forced close, so a position that never
                 # reaches 10% stays open (and blocks new entries for
