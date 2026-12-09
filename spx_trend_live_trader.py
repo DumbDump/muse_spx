@@ -47,7 +47,7 @@ to the paper worker.
   plus $0.70 (VIX_OFFSET, env-overridable, Dec 2, 2026) — ask for
   more credit in calm markets; the $2.50 cap still applies to the
   mid, so the bumped limit tops out at $3.20, and a failed VIX read
-  means no bump. The $3.50 stretch order (STRETCH_CREDIT) is placed ONLY
+  means no bump. The $4.90 stretch order (STRETCH_CREDIT) is placed ONLY
   after the primary credit order executes (Dec 1, 2026) — never
   alongside it at entry. Once placed it is a second-chance entry at
   the same legs, and the filled contracts are managed normally (50%
@@ -192,7 +192,8 @@ CONTRACTS = max(1, min(5, int(os.environ.get("CONTRACTS", "1"))))
 ENTRY_CONTRACTS = 2
 # Fixed credit for the second ("stretch") entry order: same legs as
 # the primary, fills only if the spread's value rises to it.
-STRETCH_CREDIT = float(os.environ.get("STRETCH_CREDIT", "3.50"))
+# Dec 9, 2026: raised $3.50 -> $4.90 (user instruction).
+STRETCH_CREDIT = float(os.environ.get("STRETCH_CREDIT", "4.90"))
 SPREAD_WIDTH = int(os.environ.get("SPREAD_WIDTH", "5"))
 OTM_PCT = float(os.environ.get("OTM_PCT", "0.005"))
 ENTRY_START = dtime(7, 0)
@@ -211,7 +212,7 @@ CANCEL_CREDIT = float(os.environ.get("CANCEL_CREDIT", "0.70"))
 # the primary entry limit is the mid (or the $1.00 floor) plus
 # VIX_OFFSET — ask for more credit in calm markets. The $2.50 cap
 # still applies to the mid at selection time, so the bumped limit
-# tops out at $3.20, always below the $3.50 stretch. A failed VIX
+# tops out at $3.20, always below the $4.90 stretch. A failed VIX
 # read means no bump (place at the mid as before), never a skipped
 # entry. VIX_OFFSET is env-overridable, default $0.70.
 # (Trigger commit: Railway never deployed 5df035a3, so this
@@ -1258,7 +1259,7 @@ def cancel_orphaned_stretch_orders(account):
     live second-chance entry. Tradier does not echo order tags in
     the orders feed (verified Dec 1, 2026 — the feed has no "tag"
     key), so the shape + price + no-other-reference checks are the
-    scoping. A manual day order at exactly $3.50 for the same shape
+    scoping. A manual day order at exactly $4.90 for the same shape
     with no position and no other order on its legs would also be
     cancelled; the user does not place those, and every cancel is
     logged with the order id."""
@@ -1338,7 +1339,7 @@ def run_once():
     last_pnl_day = {}
     # Working entry orders: the primary (a 2-contract limit credit
     # order at the mid) and — once the primary fills — the stretch
-    # (a 2-contract limit credit order at a fixed $3.50 credit;
+    # (a 2-contract limit credit order at a fixed $4.90 credit;
     # Dec 1, 2026: placed only after the primary executes, never
     # at entry). The primary stays working while the trend still
     # matches; it is cancelled when the trend flips, the strikes
@@ -1475,7 +1476,7 @@ def run_once():
                 # filled) so later polls keep managing THIS spread.
                 if open_spread is None:
                     open_spread = working_entry or stretch_entry
-                # Stretch placement (Dec 1, 2026): the $3.50 stretch
+                # Stretch placement (Dec 1, 2026): the $4.90 stretch
                 # is placed ONLY after the primary credit order
                 # executes — never alongside it at entry. It is a
                 # second-chance entry at the same legs once the
@@ -1895,7 +1896,7 @@ def run_once():
                 # adds VIX_OFFSET to the primary limit (mid or $1.00
                 # floor). The $2.50 cap applies to the mid at
                 # selection time, so the bumped limit tops out at
-                # $3.20 — always below the $3.50 stretch. A failed
+                # $3.20 — always below the $4.90 stretch. A failed
                 # VIX read means no bump, never a skipped entry.
                 bump, _vix = vix_bump()
                 if bump:
@@ -1923,7 +1924,7 @@ def run_once():
                 }
                 # Remember every entry this run placed, so the backstop
                 # can find a duplicate spread if one ever fills.
-                # Dec 1, 2026: the $3.50 stretch is NOT placed here —
+                # Dec 1, 2026: the $4.90 stretch is NOT placed here —
                 # it is placed only after this primary executes (see
                 # the stretch placement in the position-open branch).
                 own_entries.append(working_entry)
