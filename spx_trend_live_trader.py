@@ -967,6 +967,30 @@ def order_still_pending(account, order_id):
     return False
 
 
+def order_status(account, order_id):
+    """Return the Tradier status of an order ('filled', 'canceled',
+    'pending', 'open', 'rejected', ...), or None if the order is not
+    in the recent orders feed. Fix B (Dec 10, 2026): 'no longer
+    pending' alone cannot tell a filled order from a canceled one —
+    a canceled stretch looks identical to a filled one — so the
+    fill check verifies the real status before setting the flag."""
+    if order_id is None:
+        return None
+    data = api_get("/v1/accounts/%s/orders" % account)
+    orders_obj = data.get("orders")
+    if not isinstance(orders_obj, dict):
+        return None
+    orders = orders_obj.get("order")
+    if orders is None:
+        return None
+    if isinstance(orders, dict):
+        orders = [orders]
+    for order in orders:
+        if str(order.get("id")) == str(order_id):
+            return order.get("status")
+    return None
+
+
 def round_nickel(price):
     """Round a per-share price to the nearest $0.05 (Nov 25, 2026):
     SPX options trade in 5-cent increments, so every order price the
@@ -1468,9 +1492,17 @@ def run_once():
                 # so a cancel confirming an already-filled order gone
                 # cannot erase the both-filled transition.
                 if working_entry is not None and not order_still_pending(account, working_entry["id"]):
-                    primary_filled = True
+                    # Fix B (Dec 10, 2026): only a status of 'filled'
+                    # counts — a canceled entry is also no longer pending.
+                    if order_status(account, working_entry["id"]) == "filled":
+                        primary_filled = True
                 if stretch_entry is not None and not order_still_pending(account, stretch_entry["id"]):
-                    stretch_filled = True
+                    # Fix B (Dec 10, 2026): only a status of 'filled'
+                    # counts — a canceled stretch is also no longer
+                    # pending, and misreading it as filled flips the
+                    # worker to breakeven mode on a 2-contract position.
+                    if order_status(account, stretch_entry["id"]) == "filled":
+                        stretch_filled = True
                 position_contracts = max(abs(int(leg["quantity"])) for leg in legs)
                 # Remember which spread is ours (the entry that just
                 # filled) so later polls keep managing THIS spread.
@@ -1544,7 +1576,11 @@ def run_once():
                 # closes at breakeven, all four contracts together.
                 # Cancel any 50% take-profit GTC and place ONE
                 # breakeven GTC at the average entry credit.
-                if primary_filled and stretch_filled and position_contracts >= 2 and not breakeven_active:
+                # Fix A (Dec 10, 2026): require 4 contracts in the
+                # position — both 2-contract entries actually filled.
+                # A canceled stretch leaves 2 contracts, so the gate
+                # stays shut and the 50% take-profit keeps working.
+                if primary_filled and stretch_filled and position_contracts >= 4 and not breakeven_active:
                     _gtc_clear = True
                     if working_gtc is not None and not gtc_is_breakeven:
                         if cancel_confirmed(account, working_gtc):
