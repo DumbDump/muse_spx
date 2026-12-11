@@ -373,6 +373,15 @@ def trend_direction():
     return dir15, f15, s15
 
 
+def trend_direction_5m():
+    """'bull'/'bear' from the 9/21 EMA crossover on the 5-min bars
+    alone, or None when there is no clear read. Used by the 5-min
+    trend-flip exit (Dec 11, 2026): an open position closes when
+    the 5-min trend flips against its direction."""
+    dir5, _f5, _s5 = _ema_direction(get_bars_5m(), "5-min")
+    return dir5
+
+
 def held_aapl_strikes(account):
     """Strikes currently held in any open AAPL position in the live
     account, whatever lane opened them. Used to avoid opening a spread
@@ -1394,6 +1403,40 @@ def run_once():
                 # filled) so later polls keep managing THIS spread.
                 if open_spread is None:
                     open_spread = working_entry or stretch_entry
+                # 5-min trend-flip exit (Dec 11, 2026): if the 5-min
+                # 9/21 EMA flips against the open position's
+                # direction, close the whole position at the mid.
+                # Entry still requires 15-min + 5-min agreement; this
+                # exit keys on the 5-min alone, so a bear call closes
+                # on a bullish 5-min flip and a bull put on a bearish
+                # one. A working stretch or unfilled primary is
+                # cancelled first so it cannot fill after the close
+                # and reopen the trade; if a cancel is refused, the
+                # flat cleanup retries it, and a late fill is caught
+                # by this same check next poll. No clear 5-min read
+                # (None) means no flip close this poll.
+                _pos_entry = open_spread or working_entry or stretch_entry
+                _pos_dir = _pos_entry.get("direction") if _pos_entry else None
+                if _pos_dir in ("bull", "bear"):
+                    _dir5 = trend_direction_5m()
+                    if _dir5 is not None and _dir5 != _pos_dir:
+                        log("5-min trend flip: position is %s, 5-min EMA now %s — closing"
+                            % (_pos_dir, _dir5))
+                        if stretch_entry is not None and not stretch_filled:
+                            if cancel_confirmed(account, stretch_entry["id"]):
+                                log("stretch entry order %s cancelled (trend flip)"
+                                    % stretch_entry["id"])
+                                stretch_entry = None
+                        if working_entry is not None and not primary_filled:
+                            if cancel_confirmed(account, working_entry["id"]):
+                                log("entry order %s cancelled (trend flip)"
+                                    % working_entry["id"])
+                                working_entry = None
+                        close_position(account, legs, "5-min trend flip",
+                                       entry=_pos_entry)
+                        working_gtc = None
+                        time.sleep(POLL_SECONDS)
+                        continue
                 # Stretch placement (Dec 1, 2026): the $4.90 stretch
                 # is placed ONLY after the primary credit order
                 # executes — never alongside it at entry. It is a
