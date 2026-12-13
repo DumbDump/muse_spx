@@ -885,6 +885,17 @@ def adopt_condors(account, positions):
                  and str(p.get("symbol", "")) not in matched]
     grouped = _group_condors(leftovers)
     for legs in grouped:
+        # Same structure validation as the orders path: grouping is
+        # only a candidate finder, never proof these four legs are
+        # this worker's condor. Inverted wings, mixed expiries, or
+        # unequal quantities reject adoption outright.
+        pairs = [(str(p.get("symbol", "")),
+                  float(p.get("quantity", 0) or 0)) for p in legs]
+        ok, why = _condor_structure(pairs)
+        if not ok:
+            log("NOT adopting position-grouped condor %s: %s, leaving untouched"
+                % (", ".join(str(p.get("symbol", "")) for p in legs), why))
+            continue
         basis = -sum(float(p.get("cost_basis", 0) or 0) for p in legs)
         contracts = max(abs(float(p.get("quantity", 0) or 0)) for p in legs)
         per_share = basis / (contracts * 100.0) if contracts else 0.0
@@ -937,8 +948,9 @@ def _enrich_condor(c):
 
 def _group_condors(legs):
     """Group SPXW position legs into iron condors: one put vertical
-    (short + long, same expiry, $20-25 apart) plus one call vertical
-    with the same |quantity|. Returns a list of 4-leg lists."""
+    (short + long below it, same expiry, $20-25 apart) plus one call
+    vertical (short + long above it) with the same |quantity|.
+    Returns a list of 4-leg lists."""
     by_key = {}
     for p in legs:
         kind, strike = _leg_kind_strike(p.get("symbol", ""))
@@ -953,7 +965,14 @@ def _group_condors(legs):
         longs = sorted(s for s, q, _ in items if q > 0)
         for ss in shorts:
             for ls in longs:
-                width = abs(ss - ls)
+                # Orientation: a condor wing protects outward — put
+                # long BELOW the put short, call long ABOVE the call
+                # short. Inverted pairings must never group: abs
+                # width alone paired the 7040P short of one converted
+                # Mode 2 calendar with the 7060P long of another
+                # (Dec 11, 2026) and the worker adopted Mode 2 legs
+                # as its own condor every poll.
+                width = (ss - ls) if kind == "put" else (ls - ss)
                 if WING_WIDTH <= width <= MAX_WING_WIDTH:
                     short_p = next(p for s, q, p in items if s == ss and q < 0)
                     long_p = next(p for s, q, p in items if s == ls and q > 0)
@@ -1076,14 +1095,21 @@ def close_condor(account, condor, reason):
     """Buy back the open condor at the mid. Cancels a blocking order
     first — the working GTC take-profit, or an unfilled entry for the
     same strikes — so the close is the only order working on these
-    legs. The close is a DEBIT order for the buy-back cost; a negative
-    or zero buy-back is floored at $0.01, since Tradier rejects a
-    zero/negative price. Returns early when the condor is already
-    gone."""
+    legs. The close is a DEBIT order for the buy-back cost. A
+    non-positive buy-back is rejected, never clamped to a nickel:
+    a real condor close costs money, so a zero/negative print means
+    mis-grouped or stale legs (Dec 11, 2026: -$1,610 on Mode 2 legs
+    adopted as a condor, clamped to a $0.05 close every poll).
+    Returns early when the condor is already gone."""
     buyback, credit, fresh_legs = condor_buyback_credit(account, condor)
     if not fresh_legs:
         log("closing (%s): condor already closed, nothing to do" % reason)
         return {"already_closed": True}
+    if buyback <= 0:
+        log("closing (%s): buyback %.2f is non-positive — not a real "
+            "condor close, close rejected, legs left untouched"
+            % (reason, buyback))
+        return {"rejected_nonpositive_buyback": True, "buyback": buyback}
     legs = fresh_legs
     contracts = max(abs(int(leg["quantity"])) for leg in legs)
     price = round_nickel(buyback / (contracts * 100.0))
