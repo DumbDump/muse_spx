@@ -6,7 +6,7 @@ on the live Tradier account. It is a copy of the paper trend worker
 (spx_trend_paper_trader.py) with two changes: the host is the LIVE
 Tradier API (api.tradier.com) instead of the sandbox, and entries stop
 after MAX_ROUND_TRIPS_PER_DAY completed round-trips per day (default
-2). Everything else — trend, spreads, exits, hard exit — is identical
+4). Everything else — trend, spreads, exits, hard exit — is identical
 to the paper worker.
 
 - Tradier LIVE host only (api.tradier.com). The host is hardcoded and
@@ -74,7 +74,7 @@ to the paper worker.
   by a restart is left alone except for the GTC already working on it
   in Tradier, which the worker does not cancel.
 - DAILY CAP: at most MAX_ROUND_TRIPS_PER_DAY completed round-trips
-  per calendar day (default 2). A round-trip is one entry plus its
+  per calendar day (default 4). A round-trip is one entry plus its
   close (profit target, hard exit, or GTC fill) of the
   worker's OWN spread only — other positions vanishing (an iron
   condor expiring, a manual spread closing) do not count, and a
@@ -225,7 +225,7 @@ MAX_CREDIT_STEPS = int(os.environ.get("MAX_CREDIT_STEPS", "4"))
 EMA_FAST = int(os.environ.get("EMA_FAST", "9"))
 EMA_SLOW = int(os.environ.get("EMA_SLOW", "21"))
 ORDER_TAG = os.environ.get("ORDER_TAG", "muse-spx-trend-live")
-MAX_ROUND_TRIPS_PER_DAY = max(1, int(os.environ.get("MAX_ROUND_TRIPS_PER_DAY", "2")))
+MAX_ROUND_TRIPS_PER_DAY = max(1, int(os.environ.get("MAX_ROUND_TRIPS_PER_DAY", "4")))
 
 
 def log(msg):
