@@ -43,9 +43,15 @@ Implements one fixed rule set, nothing else:
     debit ceiling (none while MAX_DEBIT=0). The IV gate previously
     required the short leg's mid_iv to beat the long leg's on either
     side (Dec 2, 2026 — was both sides).
-  * Entry at the pair's bid: one GTC debit order at the calendar's bid
-    price (long bids minus short asks), cancelled after 5 minutes if
-    unfilled; an unfilled attempt waits 5 minutes before the next one.
+  * Entry walks up from the pair's bid (Dec 14, 2026, Option B):
+    first attempt bids the calendar's bid price (long bids minus
+    short asks) as one GTC debit order, cancelled after 5 minutes if
+    unfilled; each unfilled attempt steps the next bid up $0.10
+    (WALK_STEP_M2), capped at min(pair mid, $2.00 WALK_MAX_DEBIT),
+    with a 60s cooldown while walking (WALK_COOLDOWN_SECONDS). The
+    walk offset survives strike drift and skips; it resets on a fill
+    and on a new trading day. WALK_STEP_M2=0 restores pure bid entry
+    with the old 5-minute cooldown.
     Max debit: no ceiling (MAX_DEBIT=0, Dec 1, 2026 — the $12.00
     ceiling blocked every pair that morning, $16.20-16.85, so the user
     removed it entirely). A bid above the ceiling is not placed when
@@ -204,6 +210,23 @@ MODE = max(1, min(2, int(os.environ.get("MODE", "1"))))
 # and do not block new entries (Dec 4, 2026 gate fix).
 ENTRY_START_M2 = dtime(7, 0)
 BID_CANCEL_SECONDS = int(os.environ.get("BID_CANCEL_SECONDS", "300"))
+# Mode 2 bid walk-up (Dec 14, 2026, Option B): bid-only entry went
+# 0-for-12 on the first XSP morning — the pair bid sits ~$0.88 below
+# mid in the thin 7-DTE chain. Each unfilled attempt steps the next
+# bid up WALK_STEP_M2 toward the pair mid, never above
+# min(mid, WALK_MAX_DEBIT); the $2.00 hard cap bounds the 50%-stop
+# dollars and the conversion credit demanded on wide-quote days.
+# Cooldown while walking is WALK_COOLDOWN_SECONDS (the stepped price
+# is new information; order life stays BID_CANCEL_SECONDS). The walk
+# offset is preserved across strike drift and skips — XSP strikes
+# move $1 at a time all morning, and resetting would never reach
+# mid — and resets on a fill and on a new trading day.
+# WALK_STEP_M2=0 disables the walk-up entirely: pure bid entry with
+# the old 5-minute cooldown, instant rollback without a push.
+# (WALK_STEP above is Mode 1's separate step; do not reuse it.)
+WALK_STEP_M2 = float(os.environ.get("WALK_STEP_M2", "0.10"))
+WALK_MAX_DEBIT = float(os.environ.get("WALK_MAX_DEBIT", "2.00"))
+WALK_COOLDOWN_SECONDS = int(os.environ.get("WALK_COOLDOWN_SECONDS", "60"))
 CONVERSION_BUFFER = 1.06
 # XSP conversion (Dec 13, 2026): underlying/root XSP (1/10th SPX),
 # strikes $5 each side nearest $1, conversion spreads $1-wide.
@@ -1161,9 +1184,76 @@ def run_walkup_cycle(account, short_exp, long_exp, put, call):
     return False
 
 
+def walk_up_target(bid, mid, offset, step=None, max_debit=None):
+    """Next Mode 2 entry price walking up from the pair bid toward mid.
+
+    Mirrors the Nasdaq worker's walk_up_target with XSP caps: bid is
+    the pair's bid (long bids minus short asks), mid is the pair's
+    mid debit, offset is the dollars already walked up. Returns
+    (target, next_offset): the price to bid this attempt and the
+    offset for the next attempt (stepped up by `step`). The target
+    is bid + offset, capped at min(mid, max_debit) and floored at
+    $0.01, so it pins at the cap once the offset covers the gap and
+    follows the mid down if the market drops. The offset is relative
+    to the current bid each attempt, so strike drift re-bases the
+    walk without resetting it. When mid is at or below zero there is
+    nothing sensible to bid: target is None and the caller skips the
+    attempt, offset preserved. step <= 0 (WALK_STEP_M2=0 kill-switch)
+    returns the raw bid unchanged — pure bid entry, exactly the
+    pre-walk-up behavior, non-positive guard included downstream."""
+    if step is None:
+        step = WALK_STEP_M2
+    if max_debit is None:
+        max_debit = WALK_MAX_DEBIT
+    if step <= 0:
+        return bid, offset
+    if mid <= 0:
+        return None, offset
+    cap = min(mid, max_debit)
+    target = round(min(max(bid, 0.01) + offset, cap), 2)
+    return max(target, 0.01), round(offset + step, 2)
+
+
+# Mode 2 walk-up state: in-memory only. A restart resets the offset
+# to the bid (same as the Nasdaq worker); worst case it re-walks for
+# an hour. _walk_day stamps the trading day the offset belongs to so
+# a new day starts back at the bid.
+_walk_offset = 0.0
+_walk_day = None
+
+
+def walk_offset_for_day(today):
+    """Current walk offset, reset to 0 when the trading day changes."""
+    global _walk_offset, _walk_day
+    if _walk_day != today:
+        _walk_day = today
+        _walk_offset = 0.0
+    return _walk_offset
+
+
+def set_walk_offset(offset):
+    global _walk_offset
+    _walk_offset = offset
+
+
+def reset_walk_offset():
+    global _walk_offset
+    _walk_offset = 0.0
+
+
+def walk_cooldown_seconds():
+    """Cooldown after an unfilled Mode 2 attempt: 60s while walking,
+    the old 5 minutes when the walk-up is disabled (step <= 0)."""
+    if WALK_STEP_M2 > 0:
+        return WALK_COOLDOWN_SECONDS
+    return COOLDOWN_SECONDS
+
+
 def run_bid_entry(account, short_exp, long_exp, put, call, bid_price):
-    """Mode 2 entry: one GTC debit order at the pair's bid price, held
-    up to BID_CANCEL_SECONDS (5 minutes) and cancelled if unfilled.
+    """Mode 2 entry: one GTC debit order at the walked entry price
+    (pair bid plus walk offset, capped at min(mid, WALK_MAX_DEBIT);
+    the raw bid when the walk-up is disabled), held up to
+    BID_CANCEL_SECONDS (5 minutes) and cancelled if unfilled.
 
     Places the order, then checks its status every 30 seconds. Returns
     True when it filled (or partially filled — the remainder is
@@ -1269,8 +1359,11 @@ def run_once():
         log("TRADIER_API_KEY is not set, exiting")
         return 1
     account = resolve_account()
-    log("account %s connected (paper host %s, trading %s, contracts %d, mode %d)"
-        % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run", CONTRACTS, MODE))
+    log("account %s connected (paper host %s, trading %s, contracts %d, mode %d%s)"
+        % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run", CONTRACTS, MODE,
+           (", walk step %.2f cap %.2f cooldown %ds"
+            % (WALK_STEP_M2, WALK_MAX_DEBIT, WALK_COOLDOWN_SECONDS))
+           if MODE == 2 else ""))
     last_pnl_day = {}
     next_cycle_time = None
     while True:
@@ -1442,13 +1535,40 @@ def run_once():
                             time.sleep(POLL_SECONDS)
                             continue
                         if MODE == 2:
+                            # Walk-up (Option B): target is bid + offset
+                            # capped at min(mid, WALK_MAX_DEBIT). The
+                            # offset survives strike drift and skips
+                            # (collision/non-qualifying polls never
+                            # touch it); it advances on an unfilled
+                            # attempt and resets on a fill or new day.
+                            offset = walk_offset_for_day(today)
+                            if WALK_STEP_M2 > 0 and bid <= 0:
+                                # Non-positive bid guard, unchanged:
+                                # skip the attempt, offset preserved,
+                                # retry next poll at a fresh bid.
+                                log("entry mode 2: pair bid %.2f is "
+                                    "non-positive (mid %.2f, walk offset "
+                                    "%.2f kept), skipping entry"
+                                    % (bid, debit, offset))
+                                time.sleep(POLL_SECONDS)
+                                continue
+                            target, next_offset = walk_up_target(bid, debit, offset)
+                            if target is None:
+                                log("entry mode 2: pair mid %.2f is "
+                                    "non-positive (bid %.2f, walk offset "
+                                    "%.2f kept), skipping entry"
+                                    % (debit, bid, offset))
+                                time.sleep(POLL_SECONDS)
+                                continue
                             log("entry mode 2: XSP %.2f short %s (7DTE) / long %s "
-                                "%dP/%dC mid debit %.2f bid %.2f x %d"
+                                "%dP/%dC mid debit %.2f bid %.2f walk target %.2f "
+                                "offset %.2f x %d"
                                 % (spot, short_exp, long_exp, put, call, debit, bid,
-                                   CONTRACTS))
+                                   target, offset, CONTRACTS))
                             filled = run_bid_entry(account, short_exp, long_exp,
-                                                   put, call, bid)
+                                                   put, call, target)
                             if filled:
+                                reset_walk_offset()
                                 # Place the conversion immediately: a GTC
                                 # credit order at debit + $1.06. If the
                                 # fill has not shown in positions yet,
@@ -1458,7 +1578,9 @@ def run_once():
                                     if fill_legs and fill_basis > 0 and len(fill_legs) == 4:
                                         place_conversion(account, fill_legs, fill_basis)
                             else:
-                                next_cycle_time = datetime.now(TZ) + timedelta(minutes=5)
+                                set_walk_offset(next_offset)
+                                next_cycle_time = (datetime.now(TZ)
+                                                   + timedelta(seconds=walk_cooldown_seconds()))
                         else:
                             log("entry: XSP %.2f short %s / long %s %dP/%dC modeled debit %.2f x %d"
                                 % (spot, short_exp, long_exp, put, call, debit, CONTRACTS))
