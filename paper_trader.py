@@ -534,7 +534,10 @@ def find_best_pair_mode2(spot, expirations):
 
 
 def get_pending_orders(account):
-    """Return working orders (status pending/open) with leg symbols and tag."""
+    """Return working orders (status pending/open) with leg symbols, tag,
+    and normalized (side, symbol, qty) legs. The legs let callers match
+    an order's exact structure (e.g. this calendar's conversion GTC),
+    not just its symbol set."""
     data = api_get("/v1/accounts/%s/orders" % account)
     orders_obj = data.get("orders")
     # Same empty-response quirk as positions: a non-dict value means no
@@ -555,12 +558,20 @@ def get_pending_orders(account):
             legs = [legs]
         symbols = {leg.get("option_symbol") for leg in (legs or [])}
         symbols.discard(None)
+        norm_legs = []
+        for leg in (legs or []):
+            try:
+                qty = int(float(leg.get("quantity")))
+            except (TypeError, ValueError):
+                qty = None
+            norm_legs.append((leg.get("side"), leg.get("option_symbol"), qty))
         pending.append({
             "id": order.get("id"),
             "tag": order.get("tag"),
             "type": order.get("type"),
             "duration": order.get("duration"),
             "symbols": symbols,
+            "legs": norm_legs,
         })
     return pending
 
@@ -579,8 +590,16 @@ def has_blocking_pending_order(account, legs, exclude_id=None, ignore_credit=Fal
     on it. Credit placements (take-profit, credit close) keep the old
     rule, so no duplicate GTC is ever placed."""
     new_symbols = {symbol for _, symbol, _ in legs}
+    # exclude_id may be one id or an iterable of ids (a close can cancel
+    # both a take-profit and a conversion GTC before placing).
+    if exclude_id is None:
+        exclude_ids = set()
+    elif isinstance(exclude_id, (list, tuple, set)):
+        exclude_ids = {str(i) for i in exclude_id}
+    else:
+        exclude_ids = {str(exclude_id)}
     for order in get_pending_orders(account):
-        if exclude_id is not None and str(order["id"]) == str(exclude_id):
+        if str(order["id"]) in exclude_ids:
             continue
         if ignore_credit and order.get("type") == "credit":
             continue
@@ -831,6 +850,117 @@ def place_take_profit(account, legs, basis):
     return True
 
 
+def _conversion_legs_for(cal_legs):
+    """Conversion legs for one 4-leg calendar, or None when cal_legs is
+    not a 4-leg calendar: sell-to-close the far long legs, buy-to-open
+    new longs CONVERSION_WIDTH further OTM at the short expiry. Single
+    definition of the conversion shape, shared by place_conversion and
+    by the close path's overlap check, so the two can never drift."""
+    shorts = [l for l in cal_legs if float(l["quantity"]) < 0]
+    longs = [l for l in cal_legs if float(l["quantity"]) > 0]
+    if len(shorts) != 2 or len(longs) != 2:
+        return None
+    short_exp = min(_expiry_from_symbol(l["symbol"]) for l in shorts)
+    short_put = next((l for l in shorts
+                      if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
+    short_call = next((l for l in shorts
+                       if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
+    long_put = next((l for l in longs
+                     if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
+    long_call = next((l for l in longs
+                      if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
+    if (short_exp is None or short_put is None or short_call is None
+            or long_put is None or long_call is None):
+        return None
+    put = _strike_from_symbol(short_put["symbol"])
+    call = _strike_from_symbol(short_call["symbol"])
+    if put is None or call is None:
+        return None
+    contracts = max(abs(int(l["quantity"])) for l in cal_legs)
+    return [
+        ("sell_to_close", long_call["symbol"], contracts),
+        ("sell_to_close", long_put["symbol"], contracts),
+        ("buy_to_open", option_symbol(short_exp, call + CONVERSION_WIDTH, "C"), contracts),
+        ("buy_to_open", option_symbol(short_exp, put - CONVERSION_WIDTH, "P"), contracts),
+    ]
+
+
+def _order_legs_match(order, expected_legs):
+    """True when a pending order's legs are exactly expected_legs
+    (same side, symbol, and quantity on every leg). Exact-structure
+    matching is what keeps manual/other-lane orders safe: an order
+    that merely shares one leg symbol never matches."""
+    legs = order.get("legs") or []
+    if len(legs) != len(expected_legs):
+        return False
+    return sorted(legs) == sorted(expected_legs)
+
+
+def _working_conversion_orders(account, cal_legs):
+    """Working conversion GTCs for this specific calendar: credit GTC
+    orders whose legs exactly match this calendar's conversion shape.
+    XSP-only by construction (the expected legs are XSP symbols), so
+    legacy SPX orders and manual XSP orders sharing a symbol are
+    never returned."""
+    expected = _conversion_legs_for(cal_legs)
+    if expected is None:
+        return []
+    return [order for order in get_pending_orders(account)
+            if order.get("type") == "credit"
+            and order.get("duration") == "gtc"
+            and _order_legs_match(order, expected)]
+
+
+def _working_close_orders(account, cal_legs):
+    """Working orders whose legs exactly match this calendar's close
+    legs (a stop/DTE close, or a Mode 1 take-profit). Used to keep
+    conversion placement from colliding with a close already working:
+    both sell-to-close the far longs, so Tradier would reject the
+    second one for exceeding the long position counting open orders."""
+    expected = close_legs_for(cal_legs)
+    return [order for order in get_pending_orders(account)
+            if _order_legs_match(order, expected)]
+
+
+# Cancel verification: after a DELETE, poll the order status a few
+# times before placing a close that would collide with it.
+CANCEL_VERIFY_ATTEMPTS = 3
+CANCEL_VERIFY_DELAY_SECONDS = 1.0
+
+
+def _cancel_and_verify(account, order_id):
+    """Cancel one working order and verify it is no longer working.
+    Returns (ok, status): ok True only when the order is confirmed
+    canceled/expired/rejected (or dry-run, where no real cancel is
+    sent). status "filled" means the order filled instead — the
+    caller must not place a close against the changed position.
+    Any cancel error or unverified status returns ok False so the
+    caller skips the doomed close and retries next poll."""
+    if not ENABLE_TRADING:
+        log("DRY RUN: would cancel working order %s" % order_id)
+        return True, "dry_run"
+    try:
+        cancel_order(account, order_id)
+    except Exception as exc:  # noqa: BLE001 - retry next poll
+        log("cancel of order %s failed (%s)" % (order_id, exc))
+        return False, None
+    status = None
+    for attempt in range(CANCEL_VERIFY_ATTEMPTS):
+        if attempt:
+            time.sleep(CANCEL_VERIFY_DELAY_SECONDS)
+        try:
+            status = get_order_status(account, order_id)
+        except Exception as exc:  # noqa: BLE001 - unverified = not ok
+            log("cancel verify for order %s failed (%s)" % (order_id, exc))
+            return False, None
+        if status in ("canceled", "cancelled", "expired", "rejected"):
+            return True, status
+        if status == "filled":
+            return False, status
+    log("cancel of order %s not verified (status %s)" % (order_id, status))
+    return False, status
+
+
 def place_conversion(account, cal_legs, cal_basis):
     """Place the Mode 2 risk-free conversion GTC for one open calendar.
 
@@ -845,38 +975,34 @@ def place_conversion(account, cal_legs, cal_basis):
     legs are not a 4-leg calendar — a converted spread's legs are
     handled by the caller, never here). Silent when one is already
     working, so the per-poll check does not spam the log."""
-    shorts = [l for l in cal_legs if float(l["quantity"]) < 0]
-    longs = [l for l in cal_legs if float(l["quantity"]) > 0]
-    if len(shorts) != 2 or len(longs) != 2:
-        return False
-    short_exp = min(_expiry_from_symbol(l["symbol"]) for l in shorts)
-    short_put = next((l for l in shorts
-                      if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
-    short_call = next((l for l in shorts
-                       if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
-    long_put = next((l for l in longs
-                     if re.search(r"\d{6}P\d{8}", l["symbol"])), None)
-    long_call = next((l for l in longs
-                      if re.search(r"\d{6}C\d{8}", l["symbol"])), None)
-    if (short_exp is None or short_put is None or short_call is None
-            or long_put is None or long_call is None):
-        return False
-    put = _strike_from_symbol(short_put["symbol"])
-    call = _strike_from_symbol(short_call["symbol"])
-    if put is None or call is None:
+    conversion_legs = _conversion_legs_for(cal_legs)
+    if conversion_legs is None:
         return False
     contracts = max(abs(int(l["quantity"])) for l in cal_legs)
-    conversion_legs = [
-        ("sell_to_close", long_call["symbol"], contracts),
-        ("sell_to_close", long_put["symbol"], contracts),
-        ("buy_to_open", option_symbol(short_exp, call + CONVERSION_WIDTH, "C"), contracts),
-        ("buy_to_open", option_symbol(short_exp, put - CONVERSION_WIDTH, "P"), contracts),
-    ]
     debit_per_share = cal_basis / (contracts * 100.0)
     target = round_penny(debit_per_share + CONVERSION_BUFFER)
     blocked, _ = has_blocking_pending_order(account, conversion_legs)
     if blocked:
         return True
+    # Symmetric overlap (Dec 15, 2026): a working stop/DTE close also
+    # sell-to-closes the far longs, so placing the conversion now
+    # would be rejected for exceeding the long position counting open
+    # orders. Skip placement while a close is working; the per-poll
+    # heal places the conversion once the close fills, expires, or is
+    # cancelled (e.g. value recovered above the stop).
+    try:
+        close_orders = _working_close_orders(account, cal_legs)
+    except Exception as exc:  # noqa: BLE001 - fall back to old behavior
+        # The blocking check above already read pending orders; if this
+        # second read fails transiently, proceed with placement (the
+        # pre-fix behavior) rather than skipping the heal this poll.
+        log("conversion: close-overlap check failed (%s), placing anyway" % exc)
+        close_orders = []
+    if close_orders:
+        log("conversion: close order %s already working for this "
+            "calendar, conversion placement skipped this poll"
+            % close_orders[0]["id"])
+        return False
     resp = place_order(account, "credit", target, conversion_legs, duration="gtc")
     if resp.get("blocked"):
         return True
@@ -893,10 +1019,21 @@ def place_conversion(account, cal_legs, cal_basis):
 def close_position(account, legs):
     """Build and place the closing order for the given open legs.
 
-    Cancels the working take-profit order first: the one-pending rule
-    would otherwise block the close, since the take-profit carries the
-    same leg symbols. If the cancel fails, the close is skipped and the
-    next poll retries. Returns early when the position is already gone
+    Cancels overlapping working orders first: the take-profit (same leg
+    symbols, so the one-pending rule would block the close) and, in
+    Mode 2, this calendar's conversion GTC. The conversion's legs only
+    partly overlap the close's (it sell-to-closes the far longs and
+    buy-to-opens new near longs), so the exact-symbol blocking check
+    never saw it — and Tradier rejected every stop/DTE close while a
+    conversion was working, for exceeding the long position counting
+    open orders (Dec 15, 2026, 697P/707C calendar, two $0.72 debit
+    closes rejected). Only orders matching this calendar's exact
+    conversion shape are cancelled; manual/other-lane orders sharing a
+    symbol are never touched. Each cancel is verified before the
+    close is placed; if a cancel fails or cannot be verified, the
+    close is skipped and the next poll retries (the per-poll heal
+    re-places the conversion if the close never fills and value
+    recovers). Returns early when the position is already gone
     (e.g. the take-profit filled just before this poll).
 
     A position that has lost more than its debit is worth less than
@@ -929,25 +1066,44 @@ def close_position(account, legs):
     contracts = max(abs(int(leg["quantity"])) for leg in legs)
     credit = round_penny(value / (contracts * 100.0))
     close_legs = close_legs_for(legs)
+    # Orders that must be cancelled before this close can be placed:
+    # an exact-symbol/tag blocker (take-profit, or a prior close being
+    # repriced) plus this calendar's conversion GTC, whose legs only
+    # partly overlap and so never matched the blocking check.
+    cancel_ids = []
     blocked, blocking_id = has_blocking_pending_order(account, close_legs)
     if blocked:
-        try:
-            cancel_order(account, blocking_id)
-            log("closing: cancelled working order %s to place the close" % blocking_id)
-        except Exception as exc:  # noqa: BLE001 - retry next poll
-            log("closing: cancel of order %s failed (%s), close skipped, will retry"
-                % (blocking_id, exc))
-            return {"blocked": True, "blocking_order_id": blocking_id}
+        cancel_ids.append(blocking_id)
+    for order in _working_conversion_orders(account, legs):
+        if str(order["id"]) not in {str(i) for i in cancel_ids}:
+            cancel_ids.append(order["id"])
+    for order_id in cancel_ids:
+        ok, status = _cancel_and_verify(account, order_id)
+        if status == "filled":
+            # The overlapping order filled instead of cancelling: the
+            # position changed under us (converted, or already
+            # closed). Placing the original close now would trade
+            # against legs we no longer hold as a calendar.
+            log("closing: working order %s filled before it could be "
+                "cancelled, close skipped; next poll re-reads the position"
+                % order_id)
+            return {"already_closed": True, "filled_order_id": order_id}
+        if not ok:
+            log("closing: cancel of order %s not verified, close skipped, "
+                "will retry next poll" % order_id)
+            return {"blocked": True, "blocking_order_id": order_id}
+        log("closing: cancelled working order %s to place the close" % order_id)
     if credit < 0:
         order_type, price = "debit", -credit
     else:
         order_type, price = "credit", max(credit, 0.01)
     log("closing: value=%.2f basis=%.2f unrealized=%.2f %s=%.2f"
         % (value, basis, value - basis, order_type, price))
-    # exclude_order_id: the cancel above just removed this order, but a
-    # stale feed may still list it — do not let it block its own close.
+    # exclude_order_id: the cancels above just removed these orders,
+    # but a stale feed may still list them — do not let them block
+    # their own close.
     return place_order(account, order_type, price, close_legs,
-                       exclude_order_id=blocking_id if blocked else None)
+                       exclude_order_id=cancel_ids or None)
 
 
 def get_order_status(account, order_id):
