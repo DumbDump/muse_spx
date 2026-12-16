@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""XSP double-calendar paper trader for Railway.
+"""SPX double-calendar paper trader for Railway.
 
-Dec 13, 2026: converted from SPX to XSP (user pick: replace SPX
-Mode 2 with XSP). XSP is 1/10th SPX (~706), $1 strike intervals,
-$0.01 tick. Strikes $5 each side of XSP nearest $1, conversion
-spreads $1-wide, CONVERSION_BUFFER $1.06 (worst case +$0.06/share).
-The 8 converted SPX pairs still open in the paper account are
-ignored entirely: every position/order read filters to the XSP root
-only, so SPX/SPXW legs are never touched, never block entries, and
-never get cleaned up. Mode 1 now also points at XSP (walk defaults
-rescaled); deployed mode remains Mode 2.
+Dec 16, 2026: reverted from XSP back to SPX (user instruction
+"Change mode2 to spx", picked "Build SPX Mode 2, push after close").
+This undoes the Dec 13 XSP conversion while keeping the Dec 14
+walk-up entry (rescaled x10) and the Dec 15 stop fix. Strikes $50
+each side of SPX nearest $5, conversion spreads $5-wide,
+CONVERSION_BUFFER $5.30 (worst case +$0.30/share), all order prices
+in $0.05 nickel increments. The XSP positions still open in the
+paper account (unconverted 697P/707C Dec 21/22 calendar with its
+working $2.37 conversion GTC, and the converted Dec 21 pair) are
+orphaned by this revert: every position/order read filters to the
+SPXW root only, so XSP legs are never touched, never block entries,
+and never get cleaned up. The converted SPX Dec 16 x3 / Dec 17 x3
+pairs are recognized as converted: they do not block entries, and
+leg-collision avoidance still applies to their strikes. Mode 1
+points back at SPX too (walk defaults rescaled); deployed mode
+remains Mode 2.
 
 Implements one fixed rule set, nothing else:
 
@@ -18,17 +25,17 @@ Implements one fixed rule set, nothing else:
   API key must match the host; the account is resolved from the profile,
   so the paper key gives the paper account and the live key gives the
   live account. Any other TRADIER_HOST value refuses to start.
-- XSP double calendars only: sell the nearer expiry put and call, buy the
+- SPX double calendars only: sell the nearer expiry put and call, buy the
   next expiry at the same strikes.
-- Strikes $5 each side of the current XSP price, rounded to the nearest
-  1-point strike.
+- Strikes $50 each side of the current SPX price, rounded to the nearest
+  5-point strike.
 - Short leg 3-5 DTE at entry, long leg the next expiry after the short leg.
   Any weekday pair qualifies.
 - Entry window 8:00 a.m.-12:30 p.m. America/Los_Angeles, weekdays only.
   (Mode 2 opens at 7:00 a.m.; see below.)
 - Walk-up entry, no day skip: while flat and in the window, the worker
   evaluates every poll (3 minutes). When the cheapest pair previews at
-  or under MAX_DEBIT, it bids $0.90 and walks up $0.01 every 30 seconds,
+  or under MAX_DEBIT, it bids $9.00 and walks up $0.10 every 30 seconds,
   cancelling and replacing at each step; a fill at any step
   opens the position. An unfilled cycle cancels and waits 5 minutes
   before the next cycle. Pairs over $12.00 are logged with their actual
@@ -46,8 +53,8 @@ Implements one fixed rule set, nothing else:
   * Entry walks up from the pair's bid (Dec 14, 2026, Option B):
     first attempt bids the calendar's bid price (long bids minus
     short asks) as one GTC debit order, cancelled after 5 minutes if
-    unfilled; each unfilled attempt steps the next bid up $0.10
-    (WALK_STEP_M2), capped at min(pair mid, $2.00 WALK_MAX_DEBIT),
+    unfilled; each unfilled attempt steps the next bid up $1.00
+    (WALK_STEP_M2), capped at min(pair mid, $20.00 WALK_MAX_DEBIT),
     with a 60s cooldown while walking (WALK_COOLDOWN_SECONDS). The
     walk offset survives strike drift and skips; it resets on a fill
     and on a new trading day. WALK_STEP_M2=0 restores pure bid entry
@@ -58,11 +65,11 @@ Implements one fixed rule set, nothing else:
     one is set.
   * After a fill, instead of the 10% take-profit, the worker places a
     GTC conversion order: sell-to-close the far long legs and
-    buy-to-open new long legs $1 further out-of-the-money at the short
-    expiry (call +1, put -1), at a net credit of the fill debit + $1.06.
-    A fill turns the calendar into two $1-wide vertical credit spreads
-    with $1.06 in hand against a $1 max loss on the tested side, so
-    the converted position is risk-free (worst case +$0.06). The
+    buy-to-open new long legs $5 further out-of-the-money at the short
+    expiry (call +5, put -5), at a net credit of the fill debit + $5.30.
+    A fill turns the calendar into two $5-wide vertical credit spreads
+    with $5.30 in hand against a $5 max loss on the tested side, so
+    the converted position is risk-free (worst case +$0.30). The
     conversion GTC is healed on every poll while the calendar is open,
     like the Mode 1 take-profit. The 10% poll exit does not run in
     Mode 2. Once converted, the spreads are left alone until expiry
@@ -71,14 +78,14 @@ Implements one fixed rule set, nothing else:
 - Max 5 contracts per trade, one position at a time — enforced by a
   hard gate, not just the per-poll read: before a walk-up cycle starts,
   and before every walk-up step, the worker re-reads open positions
-  and aborts if any XSP calendar legs expiring after today are held.
+  and aborts if any SPX calendar legs expiring after today are held.
   A stale or empty positions read at poll time can never open a second
   calendar, because the gate is re-checked fresh at entry time.
 - Leg-collision avoidance: before starting a walk-up cycle, the worker
-  reads every open XSP position in the account. If either of the
+  reads every open SPX position in the account. If either of the
   calendar's strikes (put or call) is already held by another
   strategy, the pair is skipped
-  and retried next poll — the strikes move with XSP, so a later poll
+  and retried next poll — the strikes move with SPX, so a later poll
   offers clear strikes. This keeps the worker from doubling up on a
   leg another lane already holds.
 - Exit at a 10% gain on the debit basis, per calendar: as soon as an
@@ -99,7 +106,7 @@ Implements one fixed rule set, nothing else:
   never reaches 10% cannot ride through short-leg expiry.
 - No preview step: when the rules say enter or exit, the order is placed
   directly. Every placement and fill is logged immediately.
-- Every order carries a tag ("muse-xsp" by default, overridable with
+- Every order carries a tag ("muse-spx" by default, overridable with
   ORDER_TAG) so the worker's own orders are identifiable.
 - At most one pending order at a time: before placing, the worker checks
   open orders and skips if an order with its tag, or with the same leg
@@ -186,8 +193,8 @@ if MAX_DEBIT <= 0:
 # without one the skip can only be the IV gate (Mode 2) or missing data.
 CEILING_TEXT = ("" if MAX_DEBIT == float("inf")
                 else "at or under %.2f " % MAX_DEBIT)
-WALK_START = float(os.environ.get("WALK_START", "0.90"))
-WALK_STEP = float(os.environ.get("WALK_STEP", "0.01"))
+WALK_START = float(os.environ.get("WALK_START", "9.00"))
+WALK_STEP = float(os.environ.get("WALK_STEP", "0.10"))
 ENTRY_START = dtime(8, 0)
 ENTRY_END = dtime(12, 30)
 COOLDOWN_SECONDS = 300
@@ -201,42 +208,46 @@ MODE = max(1, min(2, int(os.environ.get("MODE", "1"))))
 # entry at the pair's bid as a GTC order cancelled after 5 minutes if
 # unfilled, max debit removed Dec 1, 2026 (MAX_DEBIT=0 = no ceiling).
 # replaces the 10% take-profit: it closes the far long legs and opens
-# $1-further-OTM longs at the short expiry, turning the calendar into
-# two $1-wide vertical credit spreads, at a net credit of the fill
-# debit + $1.06 — the $1.06 covers the $1 width plus a $0.06 buffer,
-# so the converted spreads are risk-free (worst case +$0.06). The 50%
+# $5-further-OTM longs at the short expiry, turning the calendar into
+# two $5-wide vertical credit spreads, at a net credit of the fill
+# debit + $5.30 — the $5.30 covers the $5 width plus a $0.30 buffer,
+# so the converted spreads are risk-free (worst case +$0.30). The 50%
 # stop and the short-DTE <= 1 time exit still apply to an unconverted
 # calendar; once converted, the spreads are left alone until expiry
 # and do not block new entries (Dec 4, 2026 gate fix).
 ENTRY_START_M2 = dtime(7, 0)
 BID_CANCEL_SECONDS = int(os.environ.get("BID_CANCEL_SECONDS", "300"))
-# Mode 2 bid walk-up (Dec 14, 2026, Option B): bid-only entry went
-# 0-for-12 on the first XSP morning — the pair bid sits ~$0.88 below
-# mid in the thin 7-DTE chain. Each unfilled attempt steps the next
-# bid up WALK_STEP_M2 toward the pair mid, never above
-# min(mid, WALK_MAX_DEBIT); the $2.00 hard cap bounds the 50%-stop
-# dollars and the conversion credit demanded on wide-quote days.
-# Cooldown while walking is WALK_COOLDOWN_SECONDS (the stepped price
-# is new information; order life stays BID_CANCEL_SECONDS). The walk
-# offset is preserved across strike drift and skips — XSP strikes
-# move $1 at a time all morning, and resetting would never reach
-# mid — and resets on a fill and on a new trading day.
+# Mode 2 bid walk-up (Dec 14, 2026, Option B, rescaled x10 for SPX
+# Dec 16, 2026): bid-only entry went 0-for-12 on the first XSP
+# morning — the pair bid sat ~$0.88 below mid in the thin 7-DTE
+# chain. Each unfilled attempt steps the next bid up WALK_STEP_M2
+# toward the pair mid, never above min(mid, WALK_MAX_DEBIT); the
+# $20.00 hard cap bounds the 50%-stop dollars and the conversion
+# credit demanded on wide-quote days. Cooldown while walking is
+# WALK_COOLDOWN_SECONDS (the stepped price is new information; order
+# life stays BID_CANCEL_SECONDS). The walk offset is preserved
+# across strike drift and skips — SPX strikes move $5 at a time, and
+# resetting would never reach mid — and resets on a fill and on a
+# new trading day. NOTE: if Railway env still carries the XSP values
+# WALK_STEP_M2=0.10 / WALK_MAX_DEBIT=2.00, they override these
+# defaults and must be updated or unset at push time.
 # WALK_STEP_M2=0 disables the walk-up entirely: pure bid entry with
 # the old 5-minute cooldown, instant rollback without a push.
 # (WALK_STEP above is Mode 1's separate step; do not reuse it.)
-WALK_STEP_M2 = float(os.environ.get("WALK_STEP_M2", "0.10"))
-WALK_MAX_DEBIT = float(os.environ.get("WALK_MAX_DEBIT", "2.00"))
+WALK_STEP_M2 = float(os.environ.get("WALK_STEP_M2", "1.00"))
+WALK_MAX_DEBIT = float(os.environ.get("WALK_MAX_DEBIT", "20.00"))
 WALK_COOLDOWN_SECONDS = int(os.environ.get("WALK_COOLDOWN_SECONDS", "60"))
-CONVERSION_BUFFER = 1.06
-# XSP conversion (Dec 13, 2026): underlying/root XSP (1/10th SPX),
-# strikes $5 each side nearest $1, conversion spreads $1-wide.
-UNDERLYING = "XSP"
-OPTION_ROOT = "XSP"
-STRIKE_OFFSET = 5
-CONVERSION_WIDTH = 1
+CONVERSION_BUFFER = 5.30
+# SPX revert (Dec 16, 2026): underlying SPX, option root SPXW,
+# strikes $50 each side nearest $5, conversion spreads $5-wide.
+# Open XSP positions are orphaned: filtered out everywhere below.
+UNDERLYING = "SPX"
+OPTION_ROOT = "SPXW"
+STRIKE_OFFSET = 50
+CONVERSION_WIDTH = 5
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "180"))
 STOP_LOSS_FRACTION = float(os.environ.get("STOP_LOSS_FRACTION", "0.50"))
-ORDER_TAG = os.environ.get("ORDER_TAG", "muse-xsp")
+ORDER_TAG = os.environ.get("ORDER_TAG", "muse-spx")
 
 
 def log(msg):
@@ -308,26 +319,21 @@ def _quote_last(symbol):
 
 
 def get_underlying_price():
-    """XSP spot. Tradier quotes XSP directly (verified Dec 13, 2026:
-    XSP last 706.62 with SPX at 7066.17); if that read fails, fall
-    back to SPX/10 rather than skipping the poll."""
-    try:
-        return _quote_last("XSP")
-    except Exception as exc:  # noqa: BLE001 - SPX/10 fallback is intentional
-        log("XSP quote failed (%s), falling back to SPX/10" % exc)
-        return _quote_last("SPX") / 10.0
+    """SPX spot, quoted directly (Dec 16, 2026 revert: no XSP read,
+    no /10 fallback). A failed read raises and the poll retries."""
+    return _quote_last("SPX")
 
 
 def round_strike(price):
-    """Nearest $1 strike (XSP strikes are $1 apart), half up:
-    spot 706.62 -> put 702 (701.62), call 712 (711.62)."""
-    return int(price + 0.5)
+    """Nearest $5 strike (SPX strikes used here are $5 apart), half
+    up: spot 6922.09 -> put 6870 (6872.09), call 6970 (6972.09)."""
+    return int(price / 5.0 + 0.5) * 5
 
 
-def _is_xsp_symbol(symbol):
-    """True for XSP option symbols. SPXW symbols start with SPX, so
-    the prefix check never matches the legacy SPX pairs still open
-    in the account — they are ignored everywhere."""
+def _is_spxw_symbol(symbol):
+    """True for SPXW option symbols. XSP symbols start with XSP, so
+    the prefix check never matches the orphaned XSP positions still
+    open in the account — they are ignored everywhere."""
     return str(symbol).startswith(OPTION_ROOT)
 
 
@@ -339,10 +345,10 @@ def option_symbol(expiry, strike, kind):
 def get_expirations():
     """Return sorted expiry dates. Falls back to weekday-derived dates.
     NOTE: Tradier's expirations endpoint takes the underlying symbol.
-    symbol=XSP with includeAllRoots=true returns the daily expiries
-    (verified Dec 13, 2026)."""
+    symbol=SPX with includeAllRoots=true returns the daily SPXW
+    expiries."""
     try:
-        data = api_get("/v1/markets/options/expirations?symbol=XSP&includeAllRoots=true")
+        data = api_get("/v1/markets/options/expirations?symbol=SPX&includeAllRoots=true")
         dates = data["expirations"]["date"]
         if isinstance(dates, str):
             dates = [dates]
@@ -371,10 +377,10 @@ def get_chain_mids(expiry):
     """Return {(strike, kind): mid} for one expiry, or {} when the endpoint
     returns no usable chain data (JSON null). Callers treat {} as 'this
     expiry skipped', never as a crash.
-    NOTE: chains take the underlying symbol XSP (verified Dec 13,
-    2026); returned option symbols carry the XSP root."""
+    NOTE: chains take the underlying symbol SPX; returned option
+    symbols carry the SPXW root."""
     data = api_get(
-        "/v1/markets/options/chains?symbol=XSP&expiration=%s&greeks=false"
+        "/v1/markets/options/chains?symbol=SPX&expiration=%s&greeks=false"
         % expiry.isoformat()
     )
     options_obj = data.get("options")
@@ -448,7 +454,7 @@ def get_chain_quotes(expiry):
     mid_iv greek. iv is None when the endpoint omits it, which fails
     the IV gate (a pair with an unknown IV never qualifies)."""
     data = api_get(
-        "/v1/markets/options/chains?symbol=XSP&expiration=%s&greeks=true"
+        "/v1/markets/options/chains?symbol=SPX&expiration=%s&greeks=true"
         % expiry.isoformat()
     )
     options_obj = data.get("options")
@@ -488,7 +494,7 @@ def find_best_pair_mode2(spot, expirations):
     call_strike, mid_debit, bid_price, s_put_iv, l_put_iv, s_call_iv,
     l_call_iv) — the four mid_iv values ride along so the skip log can
     say why a pair was skipped. The short leg is exactly 7 DTE,
-    the long leg the next listed expiry (8 DTE or more), strikes $5
+    the long leg the next listed expiry (8 DTE or more), strikes $50
     each side like Mode 1. No IV gate (removed Dec 3, 2026, user
     instruction): every candidate with full chain data qualifies,
     subject only to MAX_DEBIT. The bid
@@ -611,14 +617,14 @@ def has_blocking_pending_order(account, legs, exclude_id=None, ignore_credit=Fal
 def place_order(account, order_type, price, legs, duration="day", exclude_order_id=None):
     """legs: list of (side, symbol, qty). Returns the API response dict.
     Never creates a second pending order: if a colliding order is already
-    pending, the placement is skipped and logged. Penny backstop
-    (Dec 13, 2026): XSP options trade in $0.01 increments, so every
-    price is rounded to the nearest cent here, so no path can place a
-    non-penny order even if a caller forgets to round."""
-    _penny = round_penny(price)
-    if abs(_penny - price) > 0.001:
-        log("price %.2f rounded to penny %.2f" % (price, _penny))
-        price = _penny
+    pending, the placement is skipped and logged. Nickel backstop
+    (Dec 16, 2026 revert): SPX options trade in $0.05 increments, so
+    every price is rounded to the nearest nickel here, so no path
+    can place a non-nickel order even if a caller forgets to round."""
+    _nickel = round_nickel(price)
+    if abs(_nickel - price) > 0.001:
+        log("price %.2f rounded to nickel %.2f" % (price, _nickel))
+        price = _nickel
     blocked, blocking_id = has_blocking_pending_order(
         account, legs, exclude_id=exclude_order_id,
         ignore_credit=(order_type == "debit"))
@@ -658,7 +664,7 @@ def _expiry_from_symbol(symbol):
 
 
 def _strike_from_symbol(symbol):
-    """Strike parsed from an option symbol (XSP261221P00702000 -> 702).
+    """Strike parsed from an option symbol (SPXW261221P06870000 -> 6870).
     Returns None when no strike parses."""
     match = re.search(r"(\d{6})([PC])(\d{8})", symbol)
     if not match:
@@ -675,9 +681,9 @@ def group_calendar_legs(legs):
     order. A leg that matches no calendar (e.g. a stray single leg) is
     returned as its own one-leg group so it is never silently merged
     into another calendar's close."""
-    # XSP legs only: legacy SPX converted pairs still open in the
+    # SPXW legs only: orphaned XSP positions still open in the
     # account must never be grouped or managed here.
-    legs = [l for l in legs if _is_xsp_symbol(l["symbol"])]
+    legs = [l for l in legs if _is_spxw_symbol(l["symbol"])]
     shorts = [l for l in legs if float(l["quantity"]) < 0]
     longs = [l for l in legs if float(l["quantity"]) > 0]
     groups = []
@@ -685,10 +691,11 @@ def group_calendar_legs(legs):
     # Calendars are keyed off their short legs. All calendars opened
     # in one week share the same short expiry, so expiry alone cannot
     # separate them — pair by strike instead: this worker always sets
-    # strikes $5 each side of XSP, so a calendar's call strike is its
-    # put strike + 10 (702/712). Each short
+    # strikes $50 each side of SPX, so a calendar's call strike is its
+    # put strike + 100 (6870/6970). Each short
     # put anchors one calendar; its short call is the call at the same
-    # expiry with strike put+100, and its long legs are the same
+    # expiry with strike put+100 (2 x $50 offset), and its long legs
+    # are the same
     # strikes at the next expiry.
     short_puts = [l for l in shorts
                   if re.search(r"\d{6}P\d{8}", l["symbol"])]
@@ -736,7 +743,7 @@ def calendar_values(account):
     heartbeat reporting, which wants the whole-book number."""
     today = datetime.now(TZ).date()
     legs = [p for p in get_positions(account)
-            if _is_xsp_symbol(p["symbol"])
+            if _is_spxw_symbol(p["symbol"])
             and _expiry_from_symbol(p["symbol"]) is not None
             and _expiry_from_symbol(p["symbol"]) > today]
     if not legs:
@@ -757,15 +764,16 @@ def calendar_values(account):
 
 
 def position_value_and_basis(account):
-    """Return (net_value, net_basis, legs) for open XSP legs.
-    Only this worker's own double-calendar legs are returned: XSP legs
-    expiring after today. Legacy SPX pairs and other lanes' positions
+    """Return (net_value, net_basis, legs) for open SPXW legs.
+    Only this worker's own double-calendar legs are returned: SPXW
+    legs expiring after today. Orphaned XSP positions and other
+    lanes' positions
     are ignored, so this worker never closes another lane's position.
     The worker closes its own calendar at short-leg DTE <= 1, so its
     legs never expire today in normal operation."""
     today = datetime.now(TZ).date()
     legs = [p for p in get_positions(account)
-            if _is_xsp_symbol(p["symbol"])
+            if _is_spxw_symbol(p["symbol"])
             and _expiry_from_symbol(p["symbol"]) is not None
             and _expiry_from_symbol(p["symbol"]) > today]
     if not legs:
@@ -789,7 +797,7 @@ def short_expiry_from_legs(legs):
     """Expiry date of the short leg, parsed from the option symbols.
 
     The first 6-digit run in a symbol is the YYMMDD expiry
-    (XSP261221... alike). The short leg is the
+    (SPXW261221... alike). The short leg is the
     earliest-expiring leg with a negative quantity. Returns None when
     no expiry parses."""
     expiries = []
@@ -812,15 +820,16 @@ def close_legs_for(legs):
     return out
 
 
-def round_penny(price):
-    """Round a per-share price to the nearest $0.01 (Dec 13, 2026):
-    XSP options trade in penny increments. Half a cent rounds up
-    (2.195 -> 2.20). Computed in integer cents to dodge float error,
-    and floored at $0.01 — a $0.00 price would be rejected."""
+def round_nickel(price):
+    """Round a per-share price to the nearest $0.05 (Dec 16, 2026
+    revert): SPX options trade in nickel increments. Half a nickel
+    rounds up (2.125 -> 2.15). Computed in integer nickels to dodge
+    float error, and floored at $0.05 — a $0.00 price would be
+    rejected."""
     price = float(price)
     sign = -1.0 if price < 0 else 1.0
-    cents = int(abs(price) * 100.0 + 0.5 + 1e-6)
-    return sign * max(0.01, cents / 100.0)
+    nickels = int(abs(price) * 20.0 + 0.5 + 1e-6)
+    return sign * max(0.05, nickels / 20.0)
 
 
 def place_take_profit(account, legs, basis):
@@ -834,7 +843,7 @@ def place_take_profit(account, legs, basis):
     next poll). Silent when an order is already working, so the
     per-poll check does not spam the log."""
     contracts = max(abs(int(leg["quantity"])) for leg in legs)
-    target = round_penny(basis * 1.10 / (contracts * 100.0))
+    target = round_nickel(basis * 1.10 / (contracts * 100.0))
     close_legs = close_legs_for(legs)
     blocked, _ = has_blocking_pending_order(account, close_legs)
     if blocked:
@@ -899,8 +908,9 @@ def _order_legs_match(order, expected_legs):
 def _working_conversion_orders(account, cal_legs):
     """Working conversion GTCs for this specific calendar: credit GTC
     orders whose legs exactly match this calendar's conversion shape.
-    XSP-only by construction (the expected legs are XSP symbols), so
-    legacy SPX orders and manual XSP orders sharing a symbol are
+    SPXW-only by construction (the expected legs are SPXW
+    symbols), so orphaned XSP orders (incl. the working XSP
+    conversion GTC) and manual SPX orders sharing a symbol are
     never returned."""
     expected = _conversion_legs_for(cal_legs)
     if expected is None:
@@ -965,11 +975,11 @@ def place_conversion(account, cal_legs, cal_basis):
     """Place the Mode 2 risk-free conversion GTC for one open calendar.
 
     The order closes the far long legs (sell to close) and opens new
-    long legs $1 further out-of-the-money at the short expiry (buy to
-    open call +1 / put -1), turning the calendar into two $1-wide
+    long legs $5 further out-of-the-money at the short expiry (buy to
+    open call +5 / put -5), turning the calendar into two $5-wide
     vertical credit spreads. It sits at a net credit of the fill debit
-    per share + $1.06, so a fill recovers the debit and leaves $1.06
-    against a $1 max loss on the tested side. Returns True when a
+    per share + $5.30, so a fill recovers the debit and leaves $5.30
+    against a $5 max loss on the tested side. Returns True when a
     conversion order is now working (already pending or just placed),
     False when nothing was placed (dry-run, placement failed, or the
     legs are not a 4-leg calendar — a converted spread's legs are
@@ -980,7 +990,7 @@ def place_conversion(account, cal_legs, cal_basis):
         return False
     contracts = max(abs(int(l["quantity"])) for l in cal_legs)
     debit_per_share = cal_basis / (contracts * 100.0)
-    target = round_penny(debit_per_share + CONVERSION_BUFFER)
+    target = round_nickel(debit_per_share + CONVERSION_BUFFER)
     blocked, _ = has_blocking_pending_order(account, conversion_legs)
     if blocked:
         return True
@@ -1064,7 +1074,7 @@ def close_position(account, legs):
                 for leg in legs)
     basis = sum(float(leg["cost_basis"]) for leg in legs)
     contracts = max(abs(int(leg["quantity"])) for leg in legs)
-    credit = round_penny(value / (contracts * 100.0))
+    credit = round_nickel(value / (contracts * 100.0))
     close_legs = close_legs_for(legs)
     # Orders that must be cancelled before this close can be placed:
     # an exact-symbol/tag blocker (take-profit, or a prior close being
@@ -1096,7 +1106,7 @@ def close_position(account, legs):
     if credit < 0:
         order_type, price = "debit", -credit
     else:
-        order_type, price = "credit", max(credit, 0.01)
+        order_type, price = "credit", max(credit, 0.05)
     log("closing: value=%.2f basis=%.2f unrealized=%.2f %s=%.2f"
         % (value, basis, value - basis, order_type, price))
     # exclude_order_id: the cancels above just removed these orders,
@@ -1130,7 +1140,7 @@ def _is_calendar_close_shape(symbols):
     """True when 4 symbols form a double-calendar close: one put and
     one call at each of exactly two expiries. This worker's own
     take-profit GTC (matching strikes at both expiries) and its Mode 2
-    conversion GTC (new longs $1 further OTM at the short expiry) both
+    conversion GTC (new longs $5 further OTM at the short expiry) both
     have this shape; a condor or vertical close has one expiry, and a
     single vertical has two legs, so neither matches."""
     if len(symbols) != 4:
@@ -1167,8 +1177,9 @@ def cleanup_stale_take_profit_orders(account):
     what keep other workers' orders safe. Dec 1: the old version
     cancelled the condor worker's Jan 4 entry (order 12320, a day
     order) because it matched on credit + root + expiry after today
-    alone — day orders are never this worker's take-profits. XSP root
-    only (Dec 13, 2026): legacy SPX GTCs are never touched."""
+    alone — day orders are never this worker's take-profits. SPXW
+    root only (Dec 16, 2026 revert): orphaned XSP GTCs — including
+    the working XSP conversion GTC — are never touched."""
     try:
         pending = get_pending_orders(account)
     except Exception as exc:  # noqa: BLE001 - retry next poll
@@ -1178,7 +1189,7 @@ def cleanup_stale_take_profit_orders(account):
         if order.get("type") != "credit":
             continue
         symbols = order.get("symbols") or set()
-        if not symbols or not all(_is_xsp_symbol(s) for s in symbols):
+        if not symbols or not all(_is_spxw_symbol(s) for s in symbols):
             continue
         # Only GTC orders: every other worker enters with day orders,
         # and this worker's take-profits are GTC.
@@ -1208,17 +1219,17 @@ def cleanup_stale_take_profit_orders(account):
                 "entry path ignores it" % (order["id"], exc))
 
 
-def held_xsp_strikes(account):
-    """Strikes currently held in any open XSP position in the paper
+def held_spx_strikes(account):
+    """Strikes currently held in any open SPXW position in the paper
     account, whatever lane opened them. Used to avoid opening a
-    calendar on a strike another strategy already holds. Legacy SPX
-    strikes do not collide with XSP strikes and are ignored. Returns
-    a set of strike prices."""
+    calendar on a strike another strategy already holds (including
+    the converted SPX pairs). Orphaned XSP strikes do not collide
+    with SPX strikes and are ignored. Returns a set of strikes."""
     strikes = set()
     try:
         for p in get_positions(account):
             sym = str(p.get("symbol", ""))
-            if not _is_xsp_symbol(sym):
+            if not _is_spxw_symbol(sym):
                 continue
             strike = _strike_from_symbol(sym)
             if strike is not None:
@@ -1229,14 +1240,15 @@ def held_xsp_strikes(account):
 
 
 def has_open_calendar(account):
-    """True when the paper account holds an unconverted XSP double
+    """True when the paper account holds an unconverted SPX double
     calendar — i.e. this worker already has a position to manage.
 
     A calendar is a strike held at two different expiries with
     opposite sides: short at one expiry, long at the next. Converted
-    spreads (all legs at one expiry, $1-wide verticals), other lanes'
-    single-expiry positions, and the legacy SPX converted pairs are
-    not XSP calendars and do not block a new entry: once a calendar
+    spreads (all legs at one expiry, $5-wide verticals, incl. the
+    Dec 16/17 converted pairs), other lanes' single-expiry
+    positions, and the orphaned XSP calendar are not SPX calendars
+    and do not block a new entry: once a calendar
     is converted, the worker may open a new trade. This is the hard
     one-position gate: it re-reads positions fresh from Tradier
     (never trusting a cached or poll-start read), so a stale or empty
@@ -1247,7 +1259,7 @@ def has_open_calendar(account):
         long_exps = {}   # strike -> expiries held long
         for p in get_positions(account):
             sym = str(p.get("symbol", ""))
-            if not _is_xsp_symbol(sym):
+            if not _is_spxw_symbol(sym):
                 continue
             exp = _expiry_from_symbol(sym)
             strike = _strike_from_symbol(sym)
@@ -1343,13 +1355,14 @@ def run_walkup_cycle(account, short_exp, long_exp, put, call):
 def walk_up_target(bid, mid, offset, step=None, max_debit=None):
     """Next Mode 2 entry price walking up from the pair bid toward mid.
 
-    Mirrors the Nasdaq worker's walk_up_target with XSP caps: bid is
+    Mirrors the Nasdaq worker's walk_up_target with SPX caps: bid is
     the pair's bid (long bids minus short asks), mid is the pair's
     mid debit, offset is the dollars already walked up. Returns
     (target, next_offset): the price to bid this attempt and the
     offset for the next attempt (stepped up by `step`). The target
     is bid + offset, capped at min(mid, max_debit) and floored at
-    $0.01, so it pins at the cap once the offset covers the gap and
+    $0.05 (nickel floor), so it pins at the cap once the offset
+    covers the gap and
     follows the mid down if the market drops. The offset is relative
     to the current bid each attempt, so strike drift re-bases the
     walk without resetting it. When mid is at or below zero there is
@@ -1366,8 +1379,11 @@ def walk_up_target(bid, mid, offset, step=None, max_debit=None):
     if mid <= 0:
         return None, offset
     cap = min(mid, max_debit)
-    target = round(min(max(bid, 0.01) + offset, cap), 2)
-    return max(target, 0.01), round(offset + step, 2)
+    target = min(max(bid, 0.05) + offset, cap)
+    # SPX nickel pricing: floor to the nickel so the walked price
+    # never exceeds the cap by rounding up.
+    target = int(target * 20.0 + 1e-6) / 20.0
+    return max(target, 0.05), round(offset + step, 2)
 
 
 # Mode 2 walk-up state: in-memory only. A restart resets the offset
@@ -1428,7 +1444,7 @@ def run_bid_entry(account, short_exp, long_exp, put, call, bid_price):
     log("bid entry: GTC debit at %.2f short %s / long %s %dP/%dC"
         % (bid_price, short_exp, long_exp, put, call))
     if bid_price <= 0:
-        # XSP leg spreads are wide; the pair bid can go non-positive,
+        # Leg spreads can be wide; the pair bid can go non-positive,
         # and a debit order at a non-positive price is invalid. Skip
         # and let the cooldown/next poll retry at a fresh bid.
         log("bid entry: pair bid %.2f is non-positive, skipping entry"
@@ -1502,12 +1518,12 @@ def pnl_snapshot(account):
 
 
 def heartbeat_line(now, legs, value, basis, spot_txt, flat_state):
-    """One short status line per poll: flat/open, XSP, and state."""
+    """One short status line per poll: flat/open, SPX, and state."""
     if legs:
         unrealized = value - basis
-        return ("heartbeat: open %d legs unrealized %.2f on basis %.2f XSP %s"
+        return ("heartbeat: open %d legs unrealized %.2f on basis %.2f SPX %s"
                 % (len(legs), unrealized, basis, spot_txt))
-    return "heartbeat: flat XSP %s %s" % (spot_txt, flat_state)
+    return "heartbeat: flat SPX %s %s" % (spot_txt, flat_state)
 
 
 def run_once():
@@ -1574,7 +1590,7 @@ def run_once():
                 # after deploy, each calendar lacking a GTC gets one.
                 for cal_value, cal_basis, cal_legs in calendar_values(account):
                     # Mode 2: a group that is not a 4-leg calendar is a
-                    # converted spread (two $1-wide verticals) or a
+                    # converted spread (two $5-wide verticals) or a
                     # stray leg — left alone until expiry, never
                     # re-managed as a calendar.
                     if MODE == 2 and len(cal_legs) != 4:
@@ -1641,7 +1657,7 @@ def run_once():
                         if cheapest is not None:
                             if MODE == 2:
                                 log("no pair %squalifying "
-                                    "(XSP %.2f, best pair %.2f short %s / long %s "
+                                    "(SPX %.2f, best pair %.2f short %s / long %s "
                                     "%dP/%dC, put IV short %s vs long %s, "
                                     "call IV short %s vs long %s), "
                                     "will retry next poll"
@@ -1651,13 +1667,13 @@ def run_once():
                                        fmt_iv(cheapest[8]), fmt_iv(cheapest[9])))
                             else:
                                 log("no pair %s"
-                                    "(XSP %.2f, best pair %.2f short %s / long %s "
+                                    "(SPX %.2f, best pair %.2f short %s / long %s "
                                     "%dP/%dC), will retry next poll"
                                     % (CEILING_TEXT, spot, cheapest[4], cheapest[0],
                                        cheapest[1], cheapest[2], cheapest[3]))
                         else:
                             log("no pair %s"
-                                "(XSP %.2f, no candidate pair had full chain data), "
+                                "(SPX %.2f, no candidate pair had full chain data), "
                                 "will retry next poll"
                                 % (CEILING_TEXT, spot))
                     else:
@@ -1668,13 +1684,13 @@ def run_once():
                             short_exp, long_exp, put, call, debit = pair
                         # Leg-collision avoidance: if either of this
                         # calendar's strikes is already held in an open
-                        # XSP position (any lane), skip this pair and
-                        # retry next poll. The strikes move with XSP,
+                        # SPX position (any lane), skip this pair and
+                        # retry next poll. The strikes move with SPX,
                         # so a later poll will offer clear strikes.
-                        held = held_xsp_strikes(account)
+                        held = held_spx_strikes(account)
                         if float(put) in held or float(call) in held:
                             log("entry: skipping pair %dP/%dC, strike%s held "
-                                "(XSP %.2f), will retry next poll"
+                                "(SPX %.2f), will retry next poll"
                                 % (put, call,
                                    "s" if (float(put) in held
                                            and float(call) in held) else "",
@@ -1687,7 +1703,7 @@ def run_once():
                         # word alone.
                         if has_open_calendar(account):
                             log("entry: a calendar is already open, skipping entry "
-                                "(XSP %.2f)" % spot)
+                                "(SPX %.2f)" % spot)
                             time.sleep(POLL_SECONDS)
                             continue
                         if MODE == 2:
@@ -1716,7 +1732,7 @@ def run_once():
                                     % (debit, bid, offset))
                                 time.sleep(POLL_SECONDS)
                                 continue
-                            log("entry mode 2: XSP %.2f short %s (7DTE) / long %s "
+                            log("entry mode 2: SPX %.2f short %s (7DTE) / long %s "
                                 "%dP/%dC mid debit %.2f bid %.2f walk target %.2f "
                                 "offset %.2f x %d"
                                 % (spot, short_exp, long_exp, put, call, debit, bid,
@@ -1726,7 +1742,7 @@ def run_once():
                             if filled:
                                 reset_walk_offset()
                                 # Place the conversion immediately: a GTC
-                                # credit order at debit + $1.06. If the
+                                # credit order at debit + $5.30. If the
                                 # fill has not shown in positions yet,
                                 # the per-poll check above places it on
                                 # the next poll.
@@ -1738,7 +1754,7 @@ def run_once():
                                 next_cycle_time = (datetime.now(TZ)
                                                    + timedelta(seconds=walk_cooldown_seconds()))
                         else:
-                            log("entry: XSP %.2f short %s / long %s %dP/%dC modeled debit %.2f x %d"
+                            log("entry: SPX %.2f short %s / long %s %dP/%dC modeled debit %.2f x %d"
                                 % (spot, short_exp, long_exp, put, call, debit, CONTRACTS))
                             filled = run_walkup_cycle(account, short_exp, long_exp, put, call)
                             if filled:
