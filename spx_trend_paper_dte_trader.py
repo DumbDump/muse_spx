@@ -125,6 +125,7 @@ ENTRY_CONTRACTS = 2
 # the primary, fills only if the spread's value rises to it.
 # Dec 9, 2026: raised $3.50 -> $4.90 (user instruction).
 STRETCH_CREDIT = float(os.environ.get("STRETCH_CREDIT", "4.90"))
+ENABLE_STRETCH = os.environ.get("ENABLE_STRETCH", "1") == "1"
 SPREAD_WIDTH = int(os.environ.get("SPREAD_WIDTH", "5"))
 OTM_PCT = float(os.environ.get("OTM_PCT", "0.005"))
 ENTRY_START = dtime(7, 0)
@@ -1514,7 +1515,7 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
         # Stretch placement: only after this bucket's primary fills,
         # never after 12:00, attempted once if blocked. Same legs and
         # expiry as the primary.
-        if (bucket.primary_filled and bucket.stretch_entry is None
+        if (ENABLE_STRETCH and bucket.primary_filled and bucket.stretch_entry is None
                 and not bucket.stretch_filled
                 and not bucket.stretch_place_blocked
                 and now.time() < ENTRY_END):
