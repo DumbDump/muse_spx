@@ -7,3 +7,4 @@ qqq-live-worker: python qqq_live_trader.py
 spx-condor-worker: python spx_condor_paper_trader.py
 avgo-ema-worker: python avgo_ema_paper_trader.py
 stocks-worker: python aapl_stocks_trader.py
+spx-trend-paper-dte-worker: python spx_trend_paper_dte_trader.py
