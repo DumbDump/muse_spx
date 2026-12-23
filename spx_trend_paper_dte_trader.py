@@ -26,11 +26,13 @@ never trades real money.
   bucket's EXPIRY day only (not on entry day); a spread still listed
   after its expiry day is hard-exited on the next poll.
 - DAILY CAP: at most MAX_ROUND_TRIPS_PER_DAY completed round-trips per
-  calendar day TOTAL across all buckets (env, default 4). Counted in
-  memory from this worker's own spreads only, reset at midnight PT
-  and on restart (guardrail, not a compliance control, as in live).
-  When the cap is reached, working entry orders are cancelled and no
-  new entries are placed that day; open positions keep being managed.
+  calendar day PER BUCKET (env, default 4 each, so up to 12/day with
+  all three buckets enabled). Counted in memory from this worker's
+  own spreads only, reset at midnight PT and on restart (guardrail,
+  not a compliance control, as in live). When a bucket reaches its
+  cap, that bucket's working entry orders are cancelled and it places
+  no new entries that day; other buckets are unaffected and open
+  positions keep being managed.
 
 Strategy rules (identical to live):
 - Direction from the 9/21 EMA crossover on BOTH 15-min and 5-min SPX
@@ -72,11 +74,12 @@ Differences from the live worker:
 - NO VIX bump: VIX_OFFSET defaults to 0 (live code default is 0.70;
   live service runs 0 via env since Dec 21, 2026). Entries price at
   mid. Setting VIX_OFFSET in env re-arms the bump here too.
-- Hard exit on expiry day only; daily cap shared across buckets;
+- Hard exit on expiry day only; daily cap per bucket (each bucket up
+  to MAX_ROUND_TRIPS_PER_DAY round-trips/day);
   leg-collision shift cap MAX_SHIFT_STEPS defaults to 6 (live: 3) so
   three same-direction buckets can coexist under expiry-blind
   collision avoidance;
-  working entries are cancelled when the shared cap is reached.
+  a capped bucket's working entries are cancelled, others unaffected.
 - Orphan-stretch sweep covers stretch-shaped day orders expiring
   today through today+3 (a bucket's stretch expires on its entry
   day's target expiry), still only when no position and no other
@@ -1446,8 +1449,9 @@ def _ctx_held(ctx, buckets):
 
 def _manage_bucket(account, bucket, buckets, now, cap, ctx):
     """One poll for one bucket. Mirrors the live worker's loop body,
-    scoped to this bucket's expiry/state. `cap` is the shared daily
-    round-trip counter dict {"date": date, "count": int}."""
+    scoped to this bucket's expiry/state. `cap` is the per-bucket
+    daily round-trip counter dict {"date": date,
+    "counts": {dte: int}}."""
     today = now.date()
     label = bucket.label
     # Duplicate-entry backstop identity recovery, as in live: if the
@@ -1472,9 +1476,9 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
     buyback, credit, legs = position_value_and_basis(
         account, entry=bucket.open_spread or bucket.working_entry)
     if bucket.rt_counter.poll(legs, bucket.open_spread):
-        cap["count"] += 1
-        log("%s: round-trip completed; %d/%d today (all buckets)"
-            % (label, cap["count"], MAX_ROUND_TRIPS_PER_DAY))
+        cap["counts"][bucket.dte] = cap["counts"].get(bucket.dte, 0) + 1
+        log("%s: round-trip completed; %d/%d today (this bucket)"
+            % (label, cap["counts"][bucket.dte], MAX_ROUND_TRIPS_PER_DAY))
     if legs:
         bucket.flat_polls = 0
         bucket.last_status = "open %d legs pnl %.2f" % (len(legs), credit - buyback)
@@ -1741,16 +1745,19 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
         return
     if not ENABLE_DTE.get(bucket.dte):
         return
-    # Shared daily cap: cancel working entries and place no new ones.
-    if cap["count"] >= MAX_ROUND_TRIPS_PER_DAY:
+    # Per-bucket daily cap: cancel this bucket's working entries and
+    # place no new ones; other buckets are unaffected.
+    if cap["counts"].get(bucket.dte, 0) >= MAX_ROUND_TRIPS_PER_DAY:
         for _attr in ("working_entry", "stretch_entry"):
             _e = getattr(bucket, _attr)
             if _e is not None and cancel_confirmed(account, _e["id"]):
                 log("%s: entry order %s cancelled, daily cap reached"
                     % (label, _e["id"]))
                 setattr(bucket, _attr, None)
-        log("%s: daily cap reached (%d/%d round-trips), no new entries today"
-            % (label, cap["count"], MAX_ROUND_TRIPS_PER_DAY))
+        log("%s: daily cap reached (%d/%d round-trips this bucket), "
+            "no new entries today"
+            % (label, cap["counts"].get(bucket.dte, 0),
+               MAX_ROUND_TRIPS_PER_DAY))
         return
     direction, ema_fast, ema_slow = _ctx_trend(ctx)
     if direction is None:
@@ -1875,16 +1882,17 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
 
 def process_poll(account, buckets, now, cap):
     """One poll across all buckets. `buckets` maps DTE -> Bucket;
-    `cap` is {"date": date|None, "count": int}, mutated in place.
-    Weekday/window gating for entries is inside; open positions are
-    managed whenever this is called (run_once skips weekends)."""
+    `cap` is {"date": date|None, "counts": {dte: int}}, mutated in
+    place. Weekday/window gating for entries is inside; open
+    positions are managed whenever this is called (run_once skips
+    weekends)."""
     today = now.date()
     if cap.get("date") != today:
         cap["date"] = today
-        cap["count"] = 0
+        cap["counts"] = {d: 0 for d in buckets}
         for b in buckets.values():
             b.rt_counter.reset()
-        log("round-trip count reset for %s (cap %d/day, all buckets)"
+        log("round-trip counts reset for %s (cap %d/day per bucket)"
             % (today.isoformat(), MAX_ROUND_TRIPS_PER_DAY))
     ctx = _poll_ctx(account)
     for dte in sorted(buckets):
@@ -1893,11 +1901,14 @@ def process_poll(account, buckets, now, cap):
         spx_txt = "%.2f" % _ctx_spx(ctx)
     except Exception:
         spx_txt = "?"
-    log("heartbeat: SPX %s | %s | round-trips %d/%d"
+    log("heartbeat: SPX %s | %s | round-trips %s"
         % (spx_txt,
            " | ".join("%s %s" % (buckets[d].label, buckets[d].last_status)
                       for d in sorted(buckets)),
-           cap["count"], MAX_ROUND_TRIPS_PER_DAY))
+           " ".join("%s %d/%d" % (buckets[d].label,
+                                  cap["counts"].get(d, 0),
+                                  MAX_ROUND_TRIPS_PER_DAY)
+                    for d in sorted(buckets))))
 
 
 def run_once():
@@ -1908,7 +1919,7 @@ def run_once():
     buckets = {d: Bucket(d) for d in (1, 2, 3)}
     log("account %s connected (PAPER host %s, trading %s, contracts %d/order, stretch %.2f, "
         "spread $%d, short %.1f%% OTM, EMA %d/%d 15-min, hard exit %s PT on expiry day, "
-        "max %d round-trip(s)/day total, buckets %s, VIX_OFFSET %.2f)"
+        "max %d round-trip(s)/day per bucket, buckets %s, VIX_OFFSET %.2f)"
         % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run",
            ENTRY_CONTRACTS, STRETCH_CREDIT, SPREAD_WIDTH, OTM_PCT * 100,
            EMA_FAST, EMA_SLOW, HARD_EXIT.strftime("%H:%M"),
@@ -1917,7 +1928,7 @@ def run_once():
                     for d in (1, 2, 3)),
            VIX_OFFSET))
     last_pnl_day = {}
-    cap = {"date": None, "count": 0}
+    cap = {"date": None, "counts": {d: 0 for d in buckets}}
     while True:
         try:
             now = datetime.now(TZ)
