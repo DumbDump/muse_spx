@@ -15,13 +15,18 @@ never trades real money.
   on; DEFAULTS: all three default ON, "1"). A bucket that is off
   places no entries. Toggles are read at startup, so flipping one is a
   Railway variable change + single-service redeploy.
-- EXPIRY SELECTION: on each entry day, bucket n targets the Tradier
-  expiration exactly n calendar days out. If no SPX expiry exists that
-  day (weekend/holiday — e.g. Friday's 1 DTE is Saturday, Thursday's
-  2/3 DTE land on Sat/Sun), that bucket skips entries that day and
-  logs it. A different DTE is never silently substituted.
+- EXPIRY SELECTION: on each entry day, bucket n targets the NEXT
+  Tradier expiration on or after n calendar days out. If that day has
+  no SPX expiry (weekend/holiday), the bucket rolls forward to the
+  next listed expiry — e.g. Wed Dec 23, 2026: 1 DTE = Thu Dec 24,
+  2 DTE and 3 DTE both = Mon Dec 28 (Dec 25 holiday + weekend);
+  Friday: all three buckets = Monday. Buckets may therefore share
+  the same expiry; leg-collision avoidance keeps their strikes
+  disjoint. A bucket skips only when no listed expiry exists on or
+  after its target day.
 - ONE POSITION PER BUCKET: each enabled bucket holds at most one open
-  spread, so up to 3 spreads (one per expiry) can be open at once.
+  spread, so up to 3 spreads can be open at once (possibly sharing
+  an expiry, never sharing strikes).
   Positions are held overnight. The hard exit is 12:55 p.m. PT on the
   bucket's EXPIRY day only (not on entry day); a spread still listed
   after its expiry day is hard-exited on the next poll.
@@ -62,8 +67,11 @@ Strategy rules (identical to live):
   GTC only; manual/other-worker spreads are never managed, counted,
   or closed (their strikes still feed leg-collision avoidance).
 - Every order tagged "muse-spx-trend-paper" (ORDER_TAG env). Pending
-  -order collision checks are scoped by expiry as well as tag, so one
-  bucket's working orders do not block another bucket's.
+  -order collision checks are scoped by expiry and leg overlap, so
+  buckets sharing an expiry (holiday roll-forward) enter with
+  disjoint strikes instead of blocking each other; an untracked
+  (pre-restart/manual) pending credit order for the expiry still
+  blocks new entries.
 - Nickel rule: all order prices rounded to $0.05, backstop in
   place_order, as in live.
 
@@ -81,9 +89,10 @@ Differences from the live worker:
   collision avoidance;
   a capped bucket's working entries are cancelled, others unaffected.
 - Orphan-stretch sweep covers stretch-shaped day orders expiring
-  today through today+3 (a bucket's stretch expires on its entry
-  day's target expiry), still only when no position and no other
-  order references its legs.
+  today through today+7 (a bucket's stretch can expire up to a
+  holiday-plus-weekend roll-forward past its target day, e.g.
+  placed Wed Dec 23 for Mon Dec 28), still only when no position
+  and no other order references its legs.
 
 Safety:
 - Orders placed ONLY when ENABLE_TRADING="1"; otherwise dry-run logs
@@ -164,8 +173,9 @@ EMA_FAST = int(os.environ.get("EMA_FAST", "9"))
 EMA_SLOW = int(os.environ.get("EMA_SLOW", "21"))
 ORDER_TAG = os.environ.get("ORDER_TAG", "muse-spx-trend-paper")
 MAX_ROUND_TRIPS_PER_DAY = max(1, int(os.environ.get("MAX_ROUND_TRIPS_PER_DAY", "4")))
-# DTE bucket toggles (Dec 22, 2026): each bucket trades the expiry
-# exactly that many calendar days out. All default ON.
+# DTE bucket toggles (Dec 22, 2026): each bucket trades the next
+# listed expiry on/after that many calendar days out (holiday/
+# weekend roll-forward; buckets may share an expiry). All default ON.
 ENABLE_DTE = {
     1: os.environ.get("ENABLE_1DTE", "1") == "1",
     2: os.environ.get("ENABLE_2DTE", "1") == "1",
@@ -670,13 +680,18 @@ def has_blocking_pending_order(account, legs, exclude_id=None, ignore_credit=Fal
         if order["symbols"] == new_symbols:
             return True, order["id"]
         if order["tag"] == ORDER_TAG:
-            # Paper DTE: all buckets share one tag, so a tag match only
-            # blocks when the pending order is for the same expiry.
-            # Unknown expiry on either side still blocks (safe).
+            # Paper DTE: all buckets share one tag and may share an
+            # expiry (holiday roll-forward), so a tag match blocks
+            # only when the pending order overlaps the new legs
+            # (same leg symbol) — a sibling bucket's disjoint-strike
+            # order for the same expiry does not block. Unknown
+            # expiry on either side still blocks (safe).
             order_expiries = {_expiry_from_symbol(str(sym))
                               for sym in order.get("symbols", set())}
             order_expiries.discard(None)
-            if not new_expiries or not order_expiries or (new_expiries & order_expiries):
+            if not new_expiries or not order_expiries:
+                return True, order["id"]
+            if (new_expiries & order_expiries) and (order["symbols"] & new_symbols):
                 return True, order["id"]
     return False, None
 
@@ -762,17 +777,20 @@ def cancel_confirmed(account, order_id):
     return True
 
 
-def has_pending_credit_entry(account, expiry=None):
+def has_pending_credit_entry(account, expiry=None, exclude_ids=None):
     """(True, order_id) when any pending CREDIT order has SPXW legs
     expiring on `expiry` (default: today) — an entry order, the
-    worker's own or a manual one. Paper DTE: scoped per bucket expiry,
-    so another bucket's working entry does not block this bucket, but
-    a same-expiry credit order does (one position per bucket). This
-    covers a restart, where the in-memory working entry is lost but
-    the pre-restart entry order is still working. GTC take-profits
-    and closes are debit orders and never block here. A failed
+    worker's own or a manual one. Paper DTE: scoped per bucket expiry;
+    order ids in `exclude_ids` (the buckets' tracked working/stretch
+    entries) do not block, so sibling buckets sharing an expiry via
+    holiday roll-forward can each enter, but an UNTRACKED same-expiry
+    credit order does block (one position per bucket). This covers a
+    restart, where the in-memory working entry is lost but the
+    pre-restart entry order is still working. GTC take-profits and
+    closes are debit orders and never block here. A failed
     pending-orders read is treated as blocking: a new entry must not
     be placed on an unread feed."""
+    exclude = {str(i) for i in (exclude_ids or []) if i is not None}
     today = expiry if expiry is not None else datetime.now(TZ).date()
     try:
         pending = get_pending_orders(account)
@@ -782,6 +800,8 @@ def has_pending_credit_entry(account, expiry=None):
         return True, None
     for order in pending:
         if order.get("type") != "credit":
+            continue
+        if str(order.get("id")) in exclude:
             continue
         for sym in order.get("symbols", set()):
             if (str(sym).startswith("SPXW")
@@ -1229,8 +1249,10 @@ def _is_stretch_shape(symbols, today):
     """True when 2 symbols form a stretch entry: a $5-wide vertical —
     two legs, same expiry, same kind (both puts or both calls),
     strikes SPREAD_WIDTH apart. Paper DTE: the expiry must fall in
-    today..today+3 (a bucket stretch targets its entry day's 1/2/3
-    DTE expiry; the day order itself dies at that day's close)."""
+    today..today+7 (a bucket stretch targets its entry day's expiry,
+    which holiday roll-forward can push up to ~a week out, e.g.
+    placed Wed Dec 23 for Mon Dec 28; the day order itself dies at
+    that day's close)."""
     if len(symbols) != 2:
         return False
     kinds = set()
@@ -1238,7 +1260,7 @@ def _is_stretch_shape(symbols, today):
     expiries = set()
     for s in symbols:
         exp = _expiry_from_symbol(s)
-        if exp is None or not (today <= exp <= today + timedelta(days=3)):
+        if exp is None or not (today <= exp <= today + timedelta(days=7)):
             return False
         expiries.add(exp)
         kind, strike = _leg_kind_strike(s)
@@ -1264,7 +1286,7 @@ def cancel_orphaned_stretch_orders(account):
     meant the new process never tracked the trade. Runs on
     confirmed-flat polls only. A stretch is a day credit order at
     exactly STRETCH_CREDIT for a 2-leg $5-wide SPXW vertical
-    expiring today..today+3. It is cancelled only when nothing else
+    expiring today..today+7. It is cancelled only when nothing else
     references its legs: no open position holds them and no other
     working order does — a still-working primary means the trade
     may still fill, and an open position means the stretch is a
@@ -1338,12 +1360,15 @@ def _spread_legs_for_entry(entry, expiry):
 
 
 def bucket_expiry(today, dte, expirations):
-    """Expiry for bucket `dte` on entry day `today`: exactly `dte`
-    calendar days out, only if Tradier lists that expiration. Returns
-    None when no expiry exists that day (weekend/holiday) — the bucket
-    skips entries that day; no other DTE is substituted."""
+    """Expiry for bucket `dte` on entry day `today`: the NEXT listed
+    Tradier expiration on or after `dte` calendar days out. Weekend/
+    holiday target days roll forward to the next expiry (e.g. Wed
+    Dec 23, 2026: 2 DTE and 3 DTE both land Mon Dec 28), so buckets
+    may share an expiry. Returns None only when no listed expiry
+    exists on/after the target day."""
     target = today + timedelta(days=dte)
-    return target if target in expirations else None
+    later = [e for e in expirations if e >= target]
+    return min(later) if later else None
 
 
 def enabled_dtes():
@@ -1773,7 +1798,7 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
     if expiry is None:
         if bucket.last_skip_log_date != today:
             bucket.last_skip_log_date = today
-            log("%s: no expiry exactly %d calendar day(s) out (%s), skipping bucket today"
+            log("%s: no listed expiry on/after %d calendar day(s) out (%s), skipping bucket today"
                 % (label, bucket.dte,
                    (today + timedelta(days=bucket.dte)).isoformat()))
         return
@@ -1845,9 +1870,16 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
             bucket.stretch_filled = False
         else:
             return  # same trend/strikes/expiry: leave working
-    # No new entry while a same-expiry credit order is working (a
-    # pre-restart entry or a manual order for this expiry).
-    _blocked_credit, _blocking_id = has_pending_credit_entry(account, expiry)
+    # No new entry while an UNTRACKED same-expiry credit order is
+    # working (a pre-restart entry or a manual order for this
+    # expiry); sibling buckets' tracked entries are excluded so
+    # buckets sharing an expiry can each enter.
+    _tracked_ids = [getattr(_b, _attr, {}).get("id")
+                    for _b in buckets.values()
+                    for _attr in ("working_entry", "stretch_entry", "open_spread")
+                    if getattr(_b, _attr, None)]
+    _blocked_credit, _blocking_id = has_pending_credit_entry(
+        account, expiry, exclude_ids=_tracked_ids)
     if _blocked_credit:
         log("%s: no entry: pending credit order %s for %s still working, skipping this poll"
             % (label, _blocking_id, expiry))
