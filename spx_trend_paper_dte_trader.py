@@ -20,13 +20,20 @@ never trades real money.
   no SPX expiry (weekend/holiday), the bucket rolls forward to the
   next listed expiry — e.g. Wed Dec 23, 2026: 1 DTE = Thu Dec 24,
   2 DTE and 3 DTE both = Mon Dec 28 (Dec 25 holiday + weekend);
-  Friday: all three buckets = Monday. Buckets may therefore share
-  the same expiry; leg-collision avoidance keeps their strikes
-  disjoint. A bucket skips only when no listed expiry exists on or
-  after its target day.
-- ONE POSITION PER BUCKET: each enabled bucket holds at most one open
-  spread, so up to 3 spreads can be open at once (possibly sharing
-  an expiry, never sharing strikes).
+  Friday: all three buckets = Monday. Buckets may therefore resolve
+  to the same expiry, but see one-position-per-expiry below. A
+  bucket skips only when no listed expiry exists on or after its
+  target day.
+- ONE POSITION PER EXPIRY (and per bucket): each enabled bucket
+  holds at most one open spread, and each ACTUAL expiry carries at
+  most one of this worker's spreads. When buckets roll forward to
+  a shared expiry, the lowest-numbered bucket wins it; the others
+  skip entry while that expiry is claimed by an open position, a
+  working entry, an entry placed earlier in the same poll, or an
+  existing filled tagged position (restart). On normal days the
+  buckets sit on distinct expiries, so up to 3 spreads can be open
+  at once. After the shared-expiry position closes, a bucket may
+  enter that expiry again — still one at a time.
   Positions are held overnight. The hard exit is 12:55 p.m. PT on the
   bucket's EXPIRY day only (not on entry day); a spread still listed
   after its expiry day is hard-exited on the next poll.
@@ -67,18 +74,20 @@ Strategy rules (identical to live):
   GTC only; manual/other-worker spreads are never managed, counted,
   or closed (their strikes still feed leg-collision avoidance).
 - Every order tagged "muse-spx-trend-paper" (ORDER_TAG env). Pending
-  -order collision checks are scoped by expiry and leg overlap, so
-  buckets sharing an expiry (holiday roll-forward) enter with
-  disjoint strikes instead of blocking each other; an untracked
-  (pre-restart/manual) pending credit order for the expiry still
-  blocks new entries.
+  -order collision checks are scoped by expiry and leg overlap; an
+  untracked (pre-restart/manual) pending credit order for the
+  expiry still blocks new entries, and a filled tagged position
+  still held claims its expiry after a restart so no second bucket
+  enters it.
 - Nickel rule: all order prices rounded to $0.05, backstop in
   place_order, as in live.
 
 Differences from the live worker:
 - Paper host (sandbox) instead of live; tag muse-spx-trend-paper.
 - 1/2/3 DTE buckets with env toggles instead of 0DTE only; one
-  position per bucket instead of one position total; held overnight.
+  position per bucket and per actual expiry (shared roll-forward
+  expiry: lowest bucket wins) instead of one position total; held
+  overnight.
 - NO VIX bump: VIX_OFFSET defaults to 0 (live code default is 0.70;
   live service runs 0 via env since Dec 21, 2026). Entries price at
   mid. Setting VIX_OFFSET in env re-arms the bump here too.
@@ -782,9 +791,9 @@ def has_pending_credit_entry(account, expiry=None, exclude_ids=None):
     expiring on `expiry` (default: today) — an entry order, the
     worker's own or a manual one. Paper DTE: scoped per bucket expiry;
     order ids in `exclude_ids` (the buckets' tracked working/stretch
-    entries) do not block, so sibling buckets sharing an expiry via
-    holiday roll-forward can each enter, but an UNTRACKED same-expiry
-    credit order does block (one position per bucket). This covers a
+    entries) do not block here (the expiry-claim check arbitrates
+    sibling buckets: one position per actual expiry), but an
+    UNTRACKED same-expiry credit order does block. This covers a
     restart, where the in-memory working entry is lost but the
     pre-restart entry order is still working. GTC take-profits and
     closes are debit orders and never block here. A failed
@@ -1432,7 +1441,13 @@ def _poll_ctx(account):
     return {"account": account, "trend": None, "trend_read": False,
             "dir5": None, "dir5_read": False, "expirations": None,
             "spx": None, "held": None, "sweep_done": False,
-            "no_trend_logged": False}
+            "no_trend_logged": False,
+            # One position per actual expiry: expiry -> claiming bucket
+            # label, recorded as entries are placed this poll.
+            "expiry_claims": {},
+            # Expiries claimed by filled tagged positions no bucket
+            # tracks (restart); None until read, False = read failed.
+            "tagged_claims": None, "tagged_claims_read": False}
 
 
 def _ctx_trend(ctx):
@@ -1470,6 +1485,101 @@ def _ctx_held(ctx, buckets):
             held |= _entry_strikes(b.stretch_entry)
         ctx["held"] = held
     return ctx["held"]
+
+
+def _entry_symbols(entry):
+    if not entry or not entry.get("expiry"):
+        return set()
+    side = "P" if entry.get("kind") == "put" else "C"
+    return {option_symbol(entry["expiry"], entry["short_strike"], side),
+            option_symbol(entry["expiry"], entry["long_strike"], side)}
+
+
+def _tagged_position_claims(account, buckets):
+    """Expiries claimed by this worker's filled tagged entry orders
+    whose legs are still held but which no bucket tracks — the
+    restart case (bucket attribution lost, expiry still claimed, so
+    no bucket enters a second spread on it). Manual/other-worker
+    positions carry no such order and never claim an expiry here.
+    A filled order whose legs are no longer held claims nothing, so
+    re-entry after a close is allowed."""
+    tracked = set()
+    for b in buckets.values():
+        for attr in ("open_spread", "working_entry", "stretch_entry"):
+            tracked |= _entry_symbols(getattr(b, attr, None))
+    held_symbols = {str(p.get("symbol")) for p in get_positions(account)}
+    if not held_symbols:
+        return set()
+    data = api_get("/v1/accounts/%s/orders?includeTags=true" % account)
+    orders_obj = data.get("orders")
+    if not isinstance(orders_obj, dict):
+        return set()
+    orders = orders_obj.get("order")
+    if orders is None:
+        return set()
+    if isinstance(orders, dict):
+        orders = [orders]
+    claims = set()
+    for order in orders:
+        if (order.get("status") != "filled" or order.get("type") != "credit"
+                or order.get("tag") != ORDER_TAG):
+            continue
+        legs = order.get("leg")
+        if isinstance(legs, dict):
+            legs = [legs]
+        symbols = {str(leg.get("option_symbol")) for leg in (legs or [])}
+        symbols.discard("None")
+        if symbols & tracked:
+            continue
+        if symbols & held_symbols:
+            for sym in symbols:
+                expiry = _expiry_from_symbol(sym)
+                if expiry is not None:
+                    claims.add(expiry)
+    return claims
+
+
+def _ctx_tagged_claims(ctx, buckets):
+    """Tagged-position expiry claims for this poll, read lazily once.
+    Returns a set, or False when the read failed (entry must skip:
+    an unread feed cannot prove the expiry is unclaimed)."""
+    if not ctx["tagged_claims_read"]:
+        ctx["tagged_claims_read"] = True
+        try:
+            ctx["tagged_claims"] = _tagged_position_claims(
+                ctx["account"], buckets)
+        except Exception as exc:  # noqa: BLE001 - stay safe, skip entry
+            log("tagged-position claim check failed (%s), entry skipped "
+                "this poll" % exc)
+            ctx["tagged_claims"] = False
+    return ctx["tagged_claims"]
+
+
+def _expiry_claim_reason(account, bucket, buckets, ctx, expiry):
+    """Why `expiry` is already claimed for another spread, or None
+    when this bucket may enter it. Buckets are polled lowest-first,
+    so the lowest-numbered bucket wins a shared roll-forward
+    expiry; any other bucket's open/working entry, an entry placed
+    earlier this poll, or an untracked filled tagged position
+    (restart) claims the expiry against this bucket."""
+    for dte in sorted(buckets):
+        other = buckets[dte]
+        if other is bucket:
+            continue
+        for attr in ("open_spread", "working_entry", "stretch_entry"):
+            entry = getattr(other, attr, None)
+            if entry is not None and entry.get("expiry") == expiry:
+                return "%s %s" % (other.label,
+                                  attr.replace("_", " "))
+    claimer = ctx["expiry_claims"].get(expiry)
+    if claimer is not None and claimer != bucket.label:
+        return "%s entry placed this poll" % claimer
+    tagged = _ctx_tagged_claims(ctx, buckets)
+    if tagged is False:
+        return "claim check unavailable"
+    if expiry in tagged:
+        return "existing tagged position on this expiry"
+    return None
 
 
 def _manage_bucket(account, bucket, buckets, now, cap, ctx):
@@ -1518,6 +1628,8 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
         if bucket.open_spread is None:
             bucket.open_spread = bucket.working_entry or bucket.stretch_entry
         expiry = (bucket.open_spread or {}).get("expiry")
+        if expiry is not None:
+            ctx["expiry_claims"].setdefault(expiry, label)
         # 5-min trend-flip exit, per bucket, any day the position is
         # held (including days after entry).
         _pos_entry = bucket.open_spread or bucket.working_entry or bucket.stretch_entry
@@ -1802,6 +1914,27 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
                 % (label, bucket.dte,
                    (today + timedelta(days=bucket.dte)).isoformat()))
         return
+    # One position per actual expiry: when buckets roll forward to a
+    # shared expiry, only the lowest-numbered bucket may hold/enter
+    # it. A losing bucket skips, and any working entry it already
+    # has on the claimed expiry is cancelled so it cannot fill as a
+    # second spread.
+    _claim = _expiry_claim_reason(account, bucket, buckets, ctx, expiry)
+    if _claim is not None:
+        for _attr in ("working_entry", "stretch_entry"):
+            _e = getattr(bucket, _attr)
+            if _e is not None and _e.get("expiry") == expiry:
+                if cancel_confirmed(account, _e["id"]):
+                    log("%s: entry order %s cancelled, expiry %s claimed "
+                        "by %s" % (label, _e["id"], expiry, _claim))
+                    setattr(bucket, _attr, None)
+                else:
+                    log("%s: entry order %s still working on claimed "
+                        "expiry %s, keeping it tracked"
+                        % (label, _e["id"], expiry))
+        log("%s: skipping entry: expiry %s already claimed (%s), one "
+            "position per expiry" % (label, expiry, _claim))
+        return
     try:
         spx = _ctx_spx(ctx)
     except Exception as exc:  # noqa: BLE001 - retry next poll
@@ -1872,8 +2005,8 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
             return  # same trend/strikes/expiry: leave working
     # No new entry while an UNTRACKED same-expiry credit order is
     # working (a pre-restart entry or a manual order for this
-    # expiry); sibling buckets' tracked entries are excluded so
-    # buckets sharing an expiry can each enter.
+    # expiry); sibling buckets' tracked entries are excluded here
+    # because the expiry-claim check above already arbitrates them.
     _tracked_ids = [getattr(_b, _attr, {}).get("id")
                     for _b in buckets.values()
                     for _attr in ("working_entry", "stretch_entry", "open_spread")
@@ -1894,6 +2027,10 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
            kind, short_strike, long_strike,
            "bull put" if kind == "put" else "bear call", expiry,
            spread_credit, ENTRY_CONTRACTS, STRETCH_CREDIT))
+    # Claim this expiry for the rest of the poll before placing, so
+    # a sibling bucket resolving to the same expiry skips even if
+    # this placement is dry-run/blocked or fills instantly.
+    ctx["expiry_claims"][expiry] = label
     resp = place_order(account, "credit", spread_credit, spread_legs)
     if resp.get("blocked") or resp.get("dry_run"):
         return
