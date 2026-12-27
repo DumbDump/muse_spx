@@ -8,3 +8,4 @@ spx-condor-worker: python spx_condor_paper_trader.py
 avgo-ema-worker: python avgo_ema_paper_trader.py
 stocks-worker: python aapl_stocks_trader.py
 spx-trend-paper-dte-worker: python spx_trend_paper_dte_trader.py
+stock-trend-day-worker: python stock_trend_day_trader.py
