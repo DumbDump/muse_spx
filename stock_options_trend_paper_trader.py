@@ -390,7 +390,7 @@ def select_spread(symbol, underlying, direction, chain, expiry, held):
 
 
 def get_pending_orders(account):
-    data = api_get("/v1/accounts/%s/orders" % account)
+    data = api_get("/v1/accounts/%s/orders?includeTags=true" % account)
     orders_obj = data.get("orders")
     if not isinstance(orders_obj, dict):
         return []
@@ -412,7 +412,7 @@ def get_pending_orders(account):
                 symbols.add(leg["option_symbol"])
         if o.get("option_symbol"):
             symbols.add(o["option_symbol"])
-        out.append({"id": o.get("id"), "type": o.get("type"),
+        out.append({"id": o.get("id"), "type": o.get("type"), "tag": o.get("tag"),
                     "symbols": symbols, "raw": o})
     return out
 
@@ -422,7 +422,7 @@ def place_order(account, symbol, order_type, price, legs, duration="day"):
     price = round_nickel(price)
     leg_syms = {s for _side, s, _q in legs}
     for o in get_pending_orders(account):
-        if o["symbols"] & leg_syms and o["type"] == order_type:
+        if o.get("tag") == ORDER_TAG and o["symbols"] & leg_syms and o["type"] == order_type:
             log("SKIPPED %s %s order at %.2f: pending order %s on same legs"
                 % (symbol, order_type, price, o["id"]))
             return {"blocked": True, "blocking_order_id": o["id"]}
@@ -656,7 +656,7 @@ def poll_symbol(account, state, now):
         return
     # No entry on top of a working credit order for this symbol.
     for o in get_pending_orders(account):
-        if o["type"] == "credit" and any(
+        if o.get("tag") == ORDER_TAG and o["type"] == "credit" and any(
                 s.startswith(symbol) for s in o["symbols"]):
             log("%s: pending credit order %s working, skipping entry"
                 % (symbol, o["id"]))
