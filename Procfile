@@ -10,3 +10,4 @@ stocks-worker: python aapl_stocks_trader.py
 spx-trend-paper-dte-worker: python spx_trend_paper_dte_trader.py
 stock-trend-day-worker: python stock_trend_day_trader.py
 stock-options-trend-paper-worker: python stock_options_trend_paper_trader.py
+spx-1dte-trend-live-worker: python spx_1dte_trend_live_trader.py
