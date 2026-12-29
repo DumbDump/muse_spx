@@ -34,7 +34,7 @@ never trades real money.
   buckets sit on distinct expiries, so up to 3 spreads can be open
   at once. After the shared-expiry position closes, a bucket may
   enter that expiry again — still one at a time.
-  Positions are held overnight. The hard exit is 12:55 p.m. PT on the
+  Positions are held overnight. The hard exit is 12:57 p.m. PT on the
   bucket's EXPIRY day only (not on entry day); a spread still listed
   after its expiry day is hard-exited on the next poll.
 - DAILY CAP: at most MAX_ROUND_TRIPS_PER_DAY completed round-trips per
@@ -67,7 +67,7 @@ Strategy rules (identical to live):
   ends. Both-filled -> one breakeven GTC for all 4 contracts at the
   average credit (verified-basis guard, as in live).
 - Exits per bucket: standing GTC take-profit at 50% of credit,
-  guarded poll fallback, 5-min trend-flip exit, expiry-day 12:55 p.m.
+  guarded poll fallback, 5-min trend-flip exit, expiry-day 12:57 p.m.
   PT hard exit. NO stop-loss.
 - NO ADOPTION, per bucket, as in live: only spreads this process
   opened are managed. A restart orphans open spreads to their working
@@ -151,7 +151,7 @@ SPREAD_WIDTH = int(os.environ.get("SPREAD_WIDTH", "5"))
 OTM_PCT = float(os.environ.get("OTM_PCT", "0.005"))
 ENTRY_START = dtime(7, 0)
 ENTRY_END = dtime(12, 0)
-HARD_EXIT = dtime(12, 55)
+HARD_EXIT = dtime(12, 57)
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 PROFIT_TARGET_FRACTION = float(os.environ.get("PROFIT_TARGET_FRACTION", "0.50"))
 MIN_CREDIT = float(os.environ.get("MIN_CREDIT", "1.00"))
@@ -1386,7 +1386,7 @@ def enabled_dtes():
 
 
 def hard_exit_due(now, expiry):
-    """Hard exit fires 12:55 p.m. PT on the expiry day only — never on
+    """Hard exit fires 12:57 p.m. PT on the expiry day only — never on
     the entry day of a 1/2/3 DTE spread held overnight. A spread still
     listed after its expiry day (settlement lag) is due immediately."""
     if expiry is None:
@@ -1797,7 +1797,7 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
                                "hard exit (duplicate spread %s)" % label,
                                entry=_entry)
                 bucket.orphan_gtcs.pop(_key, None)
-        # HARD EXIT: 12:55 p.m. PT on the expiry day only.
+        # HARD EXIT: 12:57 p.m. PT on the expiry day only.
         if hard_exit_due(now, expiry):
             log("%s: hard exit: closing open spread exp %s" % (label, expiry))
             close_position(account, legs, "hard exit expiry day (%s)" % label,
