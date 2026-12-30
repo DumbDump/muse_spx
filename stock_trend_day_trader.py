@@ -29,6 +29,9 @@ Defaults are liquid sub-$10 names sized ~$1,000/stock, gain ~2-3%.
   position, hard exit 12:55 p.m. PT (flat overnight, day trade
   only). NO stop loss unless STOP_PER_SHARE env is set (>0):
   exit when loss/share reaches it. Default off.
+- Flip cooldown: after a trend-flip exit, no re-entry in that
+  symbol for FLIP_COOLDOWN_MINUTES (env, default 60, 0 disables).
+  Gain/hard/stop exits do not trigger the cooldown.
 - ADOPTION (differs from option workers' no-adoption): on startup,
   existing positions in configured symbols are adopted (quantity
   sign = direction, entry = cost_basis/|qty|) so gain/flip/hard
@@ -64,6 +67,7 @@ EMA_FAST = int(os.environ.get("EMA_FAST", "9"))
 EMA_SLOW = int(os.environ.get("EMA_SLOW", "21"))
 MAX_ROUND_TRIPS_PER_DAY = max(1, int(os.environ.get("MAX_ROUND_TRIPS_PER_DAY", "4")))
 STOP_PER_SHARE = float(os.environ.get("STOP_PER_SHARE", "0") or 0)
+FLIP_COOLDOWN_MINUTES = max(0, int(os.environ.get("FLIP_COOLDOWN_MINUTES", "60")))
 
 DEFAULT_CONFIG = [
     ("NOK", 120, 0.20, "both", 5), ("CIFR", 150, 0.20, "both", 5),
@@ -240,6 +244,7 @@ class StockState:
         self.position = None  # dict(side 'long'/'short', qty, entry)
         self.round_trips = 0
         self.day = None
+        self.cooldown_until = None  # datetime; set on trend-flip exit
 
 
 def place_market_order(account, symbol, side, quantity):
@@ -286,6 +291,7 @@ def poll_stock(account, state, now):
     cfg, sym = state.cfg, state.symbol
     if state.day != now.date():
         state.day, state.round_trips = now.date(), 0
+        state.cooldown_until = None
     try:
         price = get_quote(sym)
     except Exception as exc:  # noqa: BLE001
@@ -298,12 +304,14 @@ def poll_stock(account, state, now):
         flip = (pos["side"] == "long" and trend == "bear") or \
                (pos["side"] == "short" and trend == "bull")
         reason = None
+        flipped = False
         if gain >= cfg["gain_to_exit"] - 1e-9:
             reason = "gain %.4f >= %.4f" % (gain, cfg["gain_to_exit"])
         elif STOP_PER_SHARE > 0 and gain <= -STOP_PER_SHARE:
             reason = "stop %.4f <= -%.4f" % (gain, STOP_PER_SHARE)
         elif flip:
             reason = "trend flip (%s vs %s)" % (trend, pos["side"])
+            flipped = True
         elif now.time() >= HARD_EXIT:
             reason = "hard exit %s PT" % HARD_EXIT.strftime("%H:%M")
         if reason:
@@ -313,6 +321,12 @@ def poll_stock(account, state, now):
                 % (sym, pos["side"], pos["qty"], price, pos["entry"], gain, reason))
             state.position = None
             state.round_trips += 1
+            if flipped and FLIP_COOLDOWN_MINUTES > 0:
+                state.cooldown_until = now + timedelta(
+                    minutes=FLIP_COOLDOWN_MINUTES)
+                log("%s flip cooldown until %s PT (%d min, no re-entry)"
+                    % (sym, state.cooldown_until.strftime("%H:%M"),
+                       FLIP_COOLDOWN_MINUTES))
             return "%s flat (exited, %d/%d)" % (sym, state.round_trips,
                                                 MAX_ROUND_TRIPS_PER_DAY)
         return "%s %s %d @%.2f gain %.4f" % (sym, pos["side"], pos["qty"],
@@ -322,6 +336,9 @@ def poll_stock(account, state, now):
         return "%s flat (outside window)" % sym
     if state.round_trips >= MAX_ROUND_TRIPS_PER_DAY:
         return "%s flat (cap %d)" % (sym, MAX_ROUND_TRIPS_PER_DAY)
+    if state.cooldown_until is not None and now < state.cooldown_until:
+        return "%s flat (flip cooldown until %s)" % (
+            sym, state.cooldown_until.strftime("%H:%M"))
     want = None
     if trend == "bull" and cfg["direction"] in ("long", "both"):
         want = "long"
@@ -345,10 +362,11 @@ def main():
     states = [StockState(c) for c in parse_config()]
     account = resolve_account()
     log("account %s connected (PAPER host %s, trading %s, tag %s, "
-        "cap %d/day/stock, stop %s, stocks %s)"
+        "cap %d/day/stock, stop %s, flip cooldown %s, stocks %s)"
         % (account, HOST, "ENABLED" if trading_enabled() else "dry-run",
            ORDER_TAG, MAX_ROUND_TRIPS_PER_DAY,
            ("%.4f/share" % STOP_PER_SHARE) if STOP_PER_SHARE > 0 else "off",
+           ("%d min" % FLIP_COOLDOWN_MINUTES) if FLIP_COOLDOWN_MINUTES > 0 else "off",
            ",".join("%s:%d:%.2f:%s:%dm" % (s.symbol, s.cfg["quantity"],
                     s.cfg["gain_to_exit"], s.cfg["direction"],
                     s.cfg["timeframe_minutes"]) for s in states)))
