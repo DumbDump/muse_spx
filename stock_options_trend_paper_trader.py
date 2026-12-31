@@ -11,7 +11,9 @@ orders, places nothing, cancels nothing).
 Per symbol (one position per symbol, independent state):
 - EMA 9/21 on BOTH 15-min and 5-min bars of that symbol must agree:
   bullish -> Bull Put, bearish -> Bear Call.
-- Nearest expiry 0-2 DTE; $5-wide vertical; entry window
+- Nearest expiry 2-5 DTE (raised from 0-2 Dec 31, 2026: 0-2 DTE
+  credits stayed below the $1.00 minimum at delta <= 0.35);
+  $5-wide vertical; entry window
   7:00 a.m.-12:00 p.m. PT weekdays; cap 4 round trips/day/symbol;
   3 contracts/order; mid pricing; min credit $1.00, reject credit
   > $2.50; nickel rounding; working entry cancelled if mid credit
@@ -52,7 +54,8 @@ HOST = "sandbox.tradier.com"
 BASE = "https://%s" % HOST
 SYMBOLS = [s.strip().upper() for s in
            os.environ.get("SYMBOLS", "AAPL,AMZN,MSFT").split(",") if s.strip()]
-MAX_DTE = 2
+MIN_DTE = int(os.environ.get("MIN_DTE", "2"))
+MAX_DTE = int(os.environ.get("MAX_DTE", "5"))
 API_KEY = os.environ.get("TRADIER_API_KEY", "")
 ENABLE_TRADING = os.environ.get("ENABLE_TRADING", "0") == "1"
 ENTRY_CONTRACTS = int(os.environ.get("ENTRY_CONTRACTS", "3"))
@@ -155,7 +158,7 @@ def get_expirations(symbol):
 
 def pick_expiry(symbol, today):
     for d in get_expirations(symbol):
-        if 0 <= (d - today).days <= MAX_DTE:
+        if MIN_DTE <= (d - today).days <= MAX_DTE:
             return d
     return None
 
@@ -652,7 +655,8 @@ def poll_symbol(account, state, now):
         return
     expiry = pick_expiry(symbol, today)
     if expiry is None:
-        log("%s: no expiry within 0-%d DTE, skipping" % (symbol, MAX_DTE))
+        log("%s: no expiry within %d-%d DTE, skipping"
+            % (symbol, MIN_DTE, MAX_DTE))
         return
     # No entry on top of a working credit order for this symbol.
     for o in get_pending_orders(account):
@@ -695,11 +699,13 @@ def run_once():
         return 1
     account = resolve_account()
     log("account %s connected (PAPER host %s, trading %s, symbols %s, "
-        "contracts %d/order, stretch %.2f, spread $%g, short delta<=%.2f, "
+        "contracts %d/order, stretch %.2f, spread $%g, expiry %d-%d DTE, "
+        "short delta<=%.2f, "
         "min credit %.2f, EMA %d/%d 15-min+5-min, hard exit %s PT, "
         "max %d round-trip(s)/day/symbol, tag %s)"
         % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run",
            ",".join(SYMBOLS), ENTRY_CONTRACTS, STRETCH_CREDIT, SPREAD_WIDTH,
+           MIN_DTE, MAX_DTE,
            MAX_DELTA, MIN_CREDIT, EMA_FAST, EMA_SLOW,
            HARD_EXIT.strftime("%H:%M"), MAX_ROUND_TRIPS_PER_DAY, ORDER_TAG))
     states = {s: SymbolState(s) for s in SYMBOLS}
