@@ -581,7 +581,7 @@ def poll_symbol(account, state, now):
                 and not state.breakeven_active and credit > 0:
             if state.working_gtc is None or cancel_confirmed(account, state.working_gtc):
                 resp = place_order(account, symbol, "debit", credit,
-                                   close_legs_for(legs), duration="gtc")
+                                   close_legs_for(legs), duration="day")
                 if not resp.get("blocked") and not resp.get("dry_run"):
                     state.working_gtc = resp.get("order", resp).get("id")
                     state.breakeven_active = True
@@ -591,7 +591,7 @@ def poll_symbol(account, state, now):
         if state.working_gtc is None and not state.breakeven_active and credit > 0:
             resp = place_order(account, symbol, "debit",
                                PROFIT_TARGET_FRACTION * credit,
-                               close_legs_for(legs), duration="gtc")
+                               close_legs_for(legs), duration="day")
             if not resp.get("blocked") and not resp.get("dry_run"):
                 state.working_gtc = resp.get("order", resp).get("id")
         # Exits: hard, flip, profit-target fallback (GTC not working).

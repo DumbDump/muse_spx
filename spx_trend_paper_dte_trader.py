@@ -1013,7 +1013,7 @@ def place_gtc_close(account, legs, price, label):
     and never picks up an order it did not place."""
     price = round_nickel(max(price, 0.01))
     close_legs = close_legs_for(legs)
-    resp = place_order(account, "debit", price, close_legs, duration="gtc")
+    resp = place_order(account, "debit", price, close_legs, duration="day")
     if resp.get("blocked") or resp.get("dry_run"):
         return None
     order = resp.get("order", resp)
