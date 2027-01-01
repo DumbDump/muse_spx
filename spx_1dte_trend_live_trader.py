@@ -65,13 +65,22 @@ Strategy rules (identical to live):
   order, cancelled when the bucket's position closes or the window
   ends. Both-filled -> one breakeven GTC for all 2 contracts at the
   average credit (verified-basis guard, as in live).
-- Exits per bucket: standing GTC take-profit at 50% of credit,
+- Exits per bucket: standing day take-profit at 50% of credit,
   guarded poll fallback, 5-min trend-flip exit, expiry-day 12:57 p.m.
-  PT hard exit. NO stop-loss.
-- NO ADOPTION, per bucket, as in live: only spreads this process
-  opened are managed. A restart orphans open spreads to their working
-  GTC only; manual/other-worker spreads are never managed, counted,
-  or closed (their strikes still feed leg-collision avoidance).
+  PT hard exit. NO stop-loss. The flip exit (confirmed Dec 31, 2026)
+  reads the 5-min 9/21 EMA ALONE: an open position closes as soon as
+  the 5-min EMA flips opposite its entry direction, regardless of
+  whether the 15-min EMA still agrees with the entry. This applies
+  to adopted spreads too (adoption restores the entry direction).
+- RESTART ADOPTION (Dec 31, 2026): on startup the worker reads the
+  live account's positions + orders (includeTags=true) and adopts
+  each still-held $5-wide SPX spread opened by a FILLED credit order
+  tagged "muse-spx-1dte-live" into a bucket, resuming take-profit /
+  trend-flip / hard-exit management. A working debit close on the
+  adopted legs (tagged or manual) is adopted as the standing TP so
+  no duplicate TP is placed. Manual/other-worker spreads (no filled
+  tagged entry) are never adopted, managed, counted, or closed
+  (their strikes still feed leg-collision avoidance).
 - Every order tagged "muse-spx-1dte-live" (ORDER_TAG env). Pending
   -order collision checks are scoped by expiry and leg overlap; an
   untracked (pre-restart/manual) pending credit order for the
@@ -1399,8 +1408,8 @@ def hard_exit_due(now, expiry):
 class Bucket:
     """State for one DTE bucket. Mirrors the live worker's single
     position state, one instance per DTE, so each bucket holds at
-    most one open spread. No adoption: only entries this process
-    placed for this bucket are tracked/managed."""
+    most one open spread. Entries this process placed, plus spreads
+    adopted on startup from filled tagged orders, are tracked."""
 
     def __init__(self, dte):
         self.dte = dte
@@ -1539,6 +1548,145 @@ def _tagged_position_claims(account, buckets):
     return claims
 
 
+def _orders_feed(account):
+    """All recent orders with tags (includeTags=true), as a list."""
+    data = api_get("/v1/accounts/%s/orders?includeTags=true" % account)
+    orders_obj = data.get("orders")
+    if not isinstance(orders_obj, dict):
+        return []
+    orders = orders_obj.get("order")
+    if orders is None:
+        return []
+    if isinstance(orders, dict):
+        orders = [orders]
+    return orders
+
+
+def _order_legs(order):
+    legs = order.get("leg")
+    if isinstance(legs, dict):
+        legs = [legs]
+    return legs or []
+
+
+def adopt_open_spreads(account, buckets, today=None):
+    """Restart adoption (Dec 31, 2026): adopt still-held spreads this
+    worker opened before a restart, so TP/flip/hard-exit management
+    resumes instead of orphaning them.
+
+    A spread is adopted only when ALL hold: a FILLED credit order
+    tagged ORDER_TAG opened it (sell_to_open + buy_to_open, same
+    kind/expiry, strikes SPREAD_WIDTH apart, expiry today or later),
+    and both legs are still held in the account with opposite equal
+    quantities. Manual/other-worker spreads have no such order and
+    are never adopted. Each adopted spread goes to the lowest free
+    bucket (1DTE first; extra duplicate spreads append to that
+    bucket's own_entries for the backstop path). A working debit
+    close on the exact adopted legs — tagged or manual — is adopted
+    as bucket.working_gtc so no duplicate take-profit is placed; with
+    none working, the normal poll places the 50% TP. Returns the
+    number adopted. Read failures raise; the caller logs and the
+    tagged-claim check still blocks re-entry on the expiry."""
+    today = today or datetime.now(TZ).date()
+    positions = {str(p.get("symbol")): p for p in get_positions(account)}
+    orders = _orders_feed(account)
+    # Working debit closes by exact leg-symbol set (TP adoption).
+    working_closes = {}
+    for order in orders:
+        if order.get("status") not in ("pending", "open"):
+            continue
+        if order.get("type") != "debit":
+            continue
+        symbols = frozenset(str(l.get("option_symbol"))
+                            for l in _order_legs(order))
+        if len(symbols) == 2:
+            working_closes.setdefault(symbols, order.get("id"))
+    adopted = 0
+    seen = set()
+    for order in orders:
+        if (order.get("status") != "filled" or order.get("type") != "credit"
+                or order.get("tag") != ORDER_TAG):
+            continue
+        legs = _order_legs(order)
+        if len(legs) != 2:
+            continue
+        by_side = {l.get("side"): str(l.get("option_symbol")) for l in legs}
+        short_sym = by_side.get("sell_to_open")
+        long_sym = by_side.get("buy_to_open")
+        if not short_sym or not long_sym:
+            continue
+        key = frozenset((short_sym, long_sym))
+        if key in seen:
+            continue  # primary+stretch fills of one spread
+        s_kind, s_strike = _leg_kind_strike(short_sym)
+        l_kind, l_strike = _leg_kind_strike(long_sym)
+        expiry = _expiry_from_symbol(short_sym)
+        if (s_kind is None or s_kind != l_kind or expiry is None
+                or expiry != _expiry_from_symbol(long_sym)
+                or expiry < today
+                or abs(s_strike - l_strike) != SPREAD_WIDTH
+                or not short_sym.startswith("SPXW")):
+            continue
+        short_pos = positions.get(short_sym)
+        long_pos = positions.get(long_sym)
+        if not short_pos or not long_pos:
+            continue  # already closed; claims nothing, adopt nothing
+        try:
+            s_qty = float(short_pos.get("quantity", 0))
+            l_qty = float(long_pos.get("quantity", 0))
+        except (TypeError, ValueError):
+            continue
+        if not (s_qty < 0 < l_qty and abs(s_qty) == abs(l_qty)):
+            continue
+        seen.add(key)
+        entry = {
+            "id": order.get("id"),
+            "direction": "bull" if s_kind == "put" else "bear",
+            "short_strike": int(s_strike),
+            "long_strike": int(l_strike),
+            "kind": s_kind,
+            "expiry": expiry,
+            "adopted": True,
+        }
+        bucket = None
+        for dte in sorted(buckets):
+            if buckets[dte].open_spread is None:
+                bucket = buckets[dte]
+                break
+        if bucket is None:
+            bucket = buckets[sorted(buckets)[0]]
+            entry["dte"] = bucket.dte
+            bucket.own_entries.append(entry)
+            log("adopted duplicate spread %s/%s %s exp %s into %s "
+                "backstop (all buckets occupied)"
+                % (entry["short_strike"], entry["long_strike"], s_kind,
+                   expiry, bucket.label))
+            adopted += 1
+            continue
+        entry["dte"] = bucket.dte
+        bucket.open_spread = entry
+        bucket.working_entry = entry
+        bucket.primary_filled = True
+        # Never place a fresh stretch entry for an adopted spread.
+        bucket.stretch_place_blocked = True
+        bucket.flat_polls = 0
+        bucket.own_entries.append(entry)
+        tp_id = working_closes.get(key)
+        if tp_id is not None:
+            bucket.working_gtc = tp_id
+        log("adopted open spread %s/%s %s exp %s x%d into %s "
+            "(filled tagged order %s); %s"
+            % (entry["short_strike"], entry["long_strike"], s_kind,
+               expiry, int(abs(s_qty)), bucket.label, order.get("id"),
+               ("working TP %s adopted, no duplicate placed" % tp_id)
+               if tp_id is not None else
+               "no working TP, poll will place 50% TP"))
+        adopted += 1
+    if not adopted:
+        log("adoption: no open tagged spreads to adopt")
+    return adopted
+
+
 def _ctx_tagged_claims(ctx, buckets):
     """Tagged-position expiry claims for this poll, read lazily once.
     Returns a set, or False when the read failed (entry must skip:
@@ -1631,7 +1779,10 @@ def _manage_bucket(account, bucket, buckets, now, cap, ctx):
         if expiry is not None:
             ctx["expiry_claims"].setdefault(expiry, label)
         # 5-min trend-flip exit, per bucket, any day the position is
-        # held (including days after entry).
+        # held (including days after entry and adopted spreads).
+        # _ctx_dir5 reads the 5-min EMA alone, so this fires even
+        # while the 15-min EMA still agrees with the entry direction
+        # (Dec 31, 2026 user pick, 1DTE live only).
         _pos_entry = bucket.open_spread or bucket.working_entry or bucket.stretch_entry
         _pos_dir = _pos_entry.get("direction") if _pos_entry else None
         if _pos_dir in ("bull", "bear"):
@@ -2087,7 +2238,8 @@ def run_once():
     account = resolve_account()
     buckets = {d: Bucket(d) for d in (1, 2, 3)}
     log("account %s connected (LIVE host %s, trading %s, contracts %d/order, stretch %.2f, "
-        "spread $%d, short %.1f%% OTM, EMA %d/%d 15-min, hard exit %s PT on expiry day, "
+        "spread $%d, short %.1f%% OTM, EMA %d/%d 15-min+5-min entry, "
+        "5-min flip exit, hard exit %s PT on expiry day, "
         "max %d round-trip(s)/day per bucket, buckets %s, VIX_OFFSET %.2f)"
         % (account, HOST, "ENABLED" if ENABLE_TRADING else "dry-run",
            ENTRY_CONTRACTS, STRETCH_CREDIT, SPREAD_WIDTH, OTM_PCT * 100,
@@ -2096,6 +2248,11 @@ def run_once():
            ",".join("%dDTE=%s" % (d, "on" if ENABLE_DTE[d] else "off")
                     for d in (1, 2, 3)),
            VIX_OFFSET))
+    try:
+        adopt_open_spreads(account, buckets)
+    except Exception as exc:  # noqa: BLE001 - claims still guard expiry
+        log("adoption failed (%s); tagged-claim check still blocks "
+            "re-entry on claimed expiries" % exc)
     last_pnl_day = {}
     cap = {"date": None, "counts": {d: 0 for d in buckets}}
     while True:
