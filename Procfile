@@ -12,3 +12,4 @@ stock-trend-day-worker: python stock_trend_day_trader.py
 stock-options-trend-paper-worker: python stock_options_trend_paper_trader.py
 spx-1dte-trend-live-worker: python spx_1dte_trend_live_trader.py
 td7352-live-worker: python td7352_live_trader.py
+qqq-trend-paper-worker: python qqq_trend_paper_trader.py
