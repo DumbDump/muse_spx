@@ -1079,14 +1079,14 @@ def place_gtc_take_profit(account, condor, credit):
     close_legs = close_legs_for(legs)
     existing = find_gtc_for_legs(account, close_legs)
     if existing is not None:
-        log("GTC take-profit already working (order %s), not duplicating"
+        log("day take-profit already working (order %s), not duplicating"
             % existing)
         return existing
-    resp = place_order(account, "debit", price, close_legs, duration="gtc")
+    resp = place_order(account, "debit", price, close_legs, duration="day")
     if resp.get("blocked") or resp.get("dry_run"):
         return None
     order = resp.get("order", resp)
-    log("GTC take-profit placed id=%s buyback %.2f (50%% of credit %.2f)"
+    log("day take-profit placed id=%s buyback %.2f (50%% of credit %.2f)"
         % (order.get("id"), price, credit))
     return order.get("id")
 

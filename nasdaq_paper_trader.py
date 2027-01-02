@@ -709,13 +709,13 @@ def place_take_profit(account, ticker, legs, basis):
     blocked, _ = has_blocking_pending_order(account, close_legs, tag_for(ticker))
     if blocked:
         return True
-    resp = place_order(account, ticker, "credit", target, close_legs, duration="gtc")
+    resp = place_order(account, ticker, "credit", target, close_legs, duration="day")
     if resp.get("blocked"):
         return True
     if resp.get("dry_run"):
         return False
     order = resp.get("order", resp)
-    log("take-profit: %s placed GTC credit order id=%s at %.2f (10%% on basis %.2f)"
+    log("take-profit: %s placed day credit order id=%s at %.2f (10%% on basis %.2f)"
         % (ticker, order.get("id"), target, basis))
     return True
 

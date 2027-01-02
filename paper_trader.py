@@ -848,13 +848,13 @@ def place_take_profit(account, legs, basis):
     blocked, _ = has_blocking_pending_order(account, close_legs)
     if blocked:
         return True
-    resp = place_order(account, "credit", target, close_legs, duration="gtc")
+    resp = place_order(account, "credit", target, close_legs, duration="day")
     if resp.get("blocked"):
         return True
     if resp.get("dry_run"):
         return False
     order = resp.get("order", resp)
-    log("take-profit: placed GTC credit order id=%s at %.2f (10%% on basis %.2f)"
+    log("take-profit: placed day credit order id=%s at %.2f (10%% on basis %.2f)"
         % (order.get("id"), target, basis))
     return True
 
@@ -917,7 +917,7 @@ def _working_conversion_orders(account, cal_legs):
         return []
     return [order for order in get_pending_orders(account)
             if order.get("type") == "credit"
-            and order.get("duration") == "gtc"
+            and order.get("duration") in ("day", "gtc")
             and _order_legs_match(order, expected)]
 
 
@@ -1013,13 +1013,13 @@ def place_conversion(account, cal_legs, cal_basis):
             "calendar, conversion placement skipped this poll"
             % close_orders[0]["id"])
         return False
-    resp = place_order(account, "credit", target, conversion_legs, duration="gtc")
+    resp = place_order(account, "credit", target, conversion_legs, duration="day")
     if resp.get("blocked"):
         return True
     if resp.get("dry_run"):
         return False
     order = resp.get("order", resp)
-    log("conversion: placed GTC credit order id=%s at %.2f "
+    log("conversion: placed day credit order id=%s at %.2f "
         "(debit %.2f + %.2f) legs=%s"
         % (order.get("id"), target, debit_per_share, CONVERSION_BUFFER,
            conversion_legs))
@@ -1169,15 +1169,18 @@ def cleanup_stale_take_profit_orders(account):
     available to be canceled'), and retrying a refused cancel every
     poll would spam the log — the entry path ignores credit orders
     anyway, so a refused cancel is logged once and the order is left
-    working. Only this worker's own take-profit GTCs are touched:
-    duration GTC and a double-calendar close shape (one put + one call
-    at each of two expiries). Tradier does not echo order tags in the
-    orders feed (verified Dec 1, 2026 — the feed has no "tag" key), so
-    the cleanup cannot scope by tag; the duration + shape checks are
+    working. Only this worker's own take-profit/conversion orders are
+    touched: day duration (GTC before Jan 2, 2027, when Tradier was
+    rejecting GTC orders, so legacy GTC is still recognised) and a
+    double-calendar close shape (one put + one call at each of two
+    expiries). Tradier does not echo order tags in the orders feed
+    (verified Dec 1, 2026 — the feed has no "tag" key), so the
+    cleanup cannot scope by tag; the shape + SPXW + expiry checks are
     what keep other workers' orders safe. Dec 1: the old version
     cancelled the condor worker's Jan 4 entry (order 12320, a day
     order) because it matched on credit + root + expiry after today
-    alone — day orders are never this worker's take-profits. SPXW
+    alone — that entry has one expiry, so the two-expiry shape check
+    is what now excludes it. SPXW
     root only (Dec 16, 2026 revert): orphaned XSP GTCs — including
     the working XSP conversion GTC — are never touched."""
     try:
@@ -1191,9 +1194,9 @@ def cleanup_stale_take_profit_orders(account):
         symbols = order.get("symbols") or set()
         if not symbols or not all(_is_spxw_symbol(s) for s in symbols):
             continue
-        # Only GTC orders: every other worker enters with day orders,
-        # and this worker's take-profits are GTC.
-        if order.get("duration") != "gtc":
+        # Day (current) or legacy GTC: the two-expiry shape check
+        # below is what scopes this to this worker's own orders.
+        if order.get("duration") not in ("day", "gtc"):
             continue
         # Only this worker's own take-profit GTCs: their legs expire
         # after today. A 0DTE vertical has legs expiring today and
@@ -1441,7 +1444,7 @@ def run_bid_entry(account, short_exp, long_exp, put, call, bid_price):
         ("buy_to_open", option_symbol(long_exp, put, "P"), CONTRACTS),
         ("buy_to_open", option_symbol(long_exp, call, "C"), CONTRACTS),
     ]
-    log("bid entry: GTC debit at %.2f short %s / long %s %dP/%dC"
+    log("bid entry: day debit at %.2f short %s / long %s %dP/%dC"
         % (bid_price, short_exp, long_exp, put, call))
     if bid_price <= 0:
         # Leg spreads can be wide; the pair bid can go non-positive,
@@ -1453,7 +1456,7 @@ def run_bid_entry(account, short_exp, long_exp, put, call, bid_price):
     if has_open_calendar(account):
         log("bid entry: a calendar is already open, aborting")
         return False
-    resp = place_order(account, "debit", bid_price, legs, duration="gtc")
+    resp = place_order(account, "debit", bid_price, legs, duration="day")
     if resp.get("blocked"):
         log("bid entry: blocked by an existing pending order, aborting")
         return False
